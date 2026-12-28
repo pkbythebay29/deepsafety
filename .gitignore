@@ -64,3 +64,9 @@ Thumbs.db
 .build-verify/
 .conda-release/
 .tmpbuild/
+
+.env*
+*.sqlite*
+*.db
+*.pem
+*.key

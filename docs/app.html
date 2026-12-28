@@ -2,6 +2,8 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
+    <meta name="referrer" content="no-referrer" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'; script-src 'self' https://unpkg.com/leaflet@1.9.4/dist/leaflet.js; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://unpkg.com; font-src https://fonts.gstatic.com; img-src 'self' data: https://unpkg.com https://*.tile.openstreetmap.org; connect-src 'self' https: http://localhost:* http://127.0.0.1:*" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Deep Safety | App</title>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -91,7 +93,7 @@
               <span>API mode</span>
               <span
                 class="info-badge"
-                title="Use browser://local for the in-browser runtime, or enter an HTTP base URL for a deployed Deep Safety API."
+                title="Use browser://local for the in-browser runtime, or enter a trusted HTTPS base URL for a deployed Deep Safety API."
                 >?</span
               >
             </span>
@@ -106,6 +108,12 @@
             >
           </label>
 
+          <label class="field">
+            <span>Remote API token</span>
+            <input id="apiToken" type="password" autocomplete="off" spellcheck="false" />
+            <small class="field-help">For a trusted API only. Select Save mode to connect.
+              Changing the URL clears the token. Map tiles come from OpenStreetMap.</small>
+          </label>
           <div class="grid">
             <label class="field">
               <span class="field-label-row">
@@ -140,7 +148,7 @@
           <div id="scenarioFields" class="scenario-fields"></div>
 
           <div class="callout">
-            <strong>Sign intelligence:</strong> upload a sign photo, add the
+            <strong>Sign intelligence:</strong> preview a sign photo locally, enter the
             text from the sign or OCR, and seed a release scenario directly
             from the observed warning information.
           </div>
@@ -156,12 +164,13 @@
               <span>Sign photo</span>
               <span
                 class="info-badge"
-                title="Optional sign photo. The API accepts the image payload, but classification currently depends on OCR text or manual sign text."
+                title="The photo stays on this device. Classification uses OCR text or manual sign text."
                 >?</span
               >
             </span>
-            <input id="signPhoto" type="file" accept="image/*" capture="environment" />
-            <small class="field-help">Use a live photo or an existing sign image.</small>
+            <input id="signPhoto" type="file" accept="image/png,image/jpeg,image/webp" capture="environment" />
+            <small class="field-help">Photos stay on your device. Enter the text below.</small>
+            <img id="signPreview" hidden alt="Selected sign" style="max-width: 100%; max-height: 200px" />
           </label>
 
           <label class="field">
@@ -194,7 +203,7 @@
                 >?</span
               >
             </span>
-            <input id="mapUpload" type="file" accept="image/*" />
+            <input id="mapUpload" type="file" accept="image/png,image/jpeg,image/webp" />
             <small class="field-help">Optional image overlay for plant or site context.</small>
           </label>
 

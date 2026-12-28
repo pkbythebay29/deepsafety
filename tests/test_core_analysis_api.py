@@ -1,13 +1,12 @@
 import uuid
 
-from fastapi.testclient import TestClient
+from tests.support import authenticated_client
 
-from deepsafety.api import create_app
 from deepsafety.constants import get_constant_value
 from deepsafety.data_access import get_connection, reset_runtime_caches
 
 
-client = TestClient(create_app())
+client = authenticated_client()
 
 
 def _scenario_payload(name_suffix: str) -> dict[str, object]:

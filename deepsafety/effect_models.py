@@ -53,7 +53,7 @@ def _build_curve_values(
 ) -> list[float]:
     if explicit_key in payload:
         values = payload[explicit_key]
-        if not isinstance(values, list) or not values:
+        if not isinstance(values, list) or not values or len(values) > 10_000:
             raise ModelInputError(f"Input '{explicit_key}' must be a non-empty list.")
         try:
             parsed = [float(item) for item in values]
@@ -66,6 +66,8 @@ def _build_curve_values(
     lower = _positive_float(payload, min_key)
     upper = _positive_float(payload, max_key)
     points = int(payload.get(points_key, 9))
+    if points > 10_000:
+        raise ModelInputError("Too many curve points.")
     if points < 2:
         raise ModelInputError(f"Input '{points_key}' must be at least 2.")
     if upper <= lower:

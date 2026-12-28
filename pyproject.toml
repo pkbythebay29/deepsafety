@@ -35,6 +35,7 @@ Repository = "https://github.com/pkbythebay29/deepsafety"
 Changelog = "https://github.com/pkbythebay29/deepsafety/blob/main/RELEASE_NOTES.md"
 
 [project.scripts]
+deepsafety-keygen = "deepsafety.security:main"
 deepsafety-api = "deepsafety.api:main"
 deepsafety-mcp = "deepsafety.mcp_server:main"
 

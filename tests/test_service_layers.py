@@ -1,9 +1,7 @@
-from fastapi.testclient import TestClient
-
-from deepsafety.api import create_app
+from tests.support import authenticated_client
 
 
-client = TestClient(create_app())
+client = authenticated_client()
 
 
 def test_scenario_definition_applies_worst_case_defaults() -> None:

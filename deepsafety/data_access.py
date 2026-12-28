@@ -3,13 +3,15 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-import tempfile
+import sys
 from datetime import datetime, timezone
 from functools import lru_cache
 from importlib.resources import files
 from pathlib import Path
-from threading import Lock
+from threading import Lock, local
 from typing import Any
+
+from deepsafety.security import current_principal
 
 
 MODEL_CONSTANTS_SEED: dict[str, tuple[str, ...]] = {
@@ -33,6 +35,22 @@ MODEL_CONSTANTS_SEED: dict[str, tuple[str, ...]] = {
 
 
 _DB_LOCK = Lock()
+_THREAD_STATE = local()
+_LOCK_TIMEOUT_S = 30.0
+_MAX_LISTED_ROUTES = 100
+
+# Tables whose rows belong to one principal. Child tables are reached through their parent.
+OWNED_TABLES = (
+    "scenarios",
+    "analyses",
+    "simulations",
+    "heatmaps",
+    "fault_trees",
+    "mocs",
+    "reports",
+    "jobs",
+    "pipeline_routes",
+)
 
 
 def _read_json(filename: str) -> dict[str, Any]:
@@ -44,25 +62,44 @@ def _database_path() -> str:
     configured = os.environ.get("DEEPSAFETY_DB_PATH")
     if configured:
         return configured
-    return str(Path(tempfile.gettempdir()) / "deepsafety.sqlite3")
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+    directory = base / "deepsafety"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return str(directory / "deepsafety.sqlite3")
+
+
+def _create_private_file(path: str) -> None:
+    """Create new files with private permissions inside an operator-controlled directory."""
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    os.close(os.open(path, flags, 0o600))
 
 
 def _utcnow() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def _connect() -> sqlite3.Connection:
-    database_path = _database_path()
-    connection = sqlite3.connect(database_path, check_same_thread=False)
+def _connect(database_path: str) -> sqlite3.Connection:
+    if database_path != ":memory:":
+        _create_private_file(database_path)
+    connection = sqlite3.connect(database_path, timeout=_LOCK_TIMEOUT_S)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
     return connection
 
 
-@lru_cache(maxsize=1)
 def get_connection() -> sqlite3.Connection:
-    connection = _connect()
-    initialize_database(connection)
+    """Return this thread's connection.
+
+    One connection per thread keeps concurrent requests out of each other's transactions.
+    """
+    connection = getattr(_THREAD_STATE, "connection", None)
+    if connection is None:
+        connection = _connect(_database_path())
+        initialize_database(connection)
+        _THREAD_STATE.connection = connection
     return connection
 
 
@@ -283,8 +320,23 @@ def initialize_database(connection: sqlite3.Connection | None = None) -> None:
             );
             """
         )
+        _add_owner_columns(conn)
         _seed_constants(conn)
         conn.commit()
+
+
+def _add_owner_columns(connection: sqlite3.Connection) -> None:
+    """Upgrade databases created before ownership existed.
+
+    Existing rows get an empty owner, which matches no principal, so they stay hidden
+    until an administrator assigns them.
+    """
+    connection.execute("BEGIN IMMEDIATE")
+    for table in OWNED_TABLES:
+        columns = {str(row["name"]) for row in connection.execute(f"PRAGMA table_info({table})")}
+        if "owner_id" not in columns:
+            connection.execute(f"ALTER TABLE {table} ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''")
+        connection.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_owner ON {table} (owner_id)")
 
 
 def _seed_constants(connection: sqlite3.Connection) -> None:
@@ -396,13 +448,14 @@ def create_pipeline_route(
         "created_at": timestamp,
         "updated_at": timestamp,
     }
-    with _DB_LOCK:
+    with connection:
         connection.execute(
             """
-            INSERT INTO pipeline_routes (id, name, description, points_json, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO pipeline_routes (owner_id, id, name, description, points_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             (
+                current_principal(),
                 route_id,
                 name,
                 description,
@@ -411,18 +464,20 @@ def create_pipeline_route(
                 timestamp,
             ),
         )
-        connection.commit()
     return payload
 
 
-def list_pipeline_routes() -> list[dict[str, Any]]:
+def list_pipeline_routes(*, offset: int = 0, limit: int = _MAX_LISTED_ROUTES) -> list[dict[str, Any]]:
     connection = get_connection()
     rows = connection.execute(
         """
         SELECT id, name, description, points_json, created_at, updated_at
         FROM pipeline_routes
+        WHERE owner_id = ?
         ORDER BY updated_at DESC, id DESC
-        """
+        LIMIT ? OFFSET ?
+        """,
+        (current_principal(), min(max(limit, 1), _MAX_LISTED_ROUTES), max(0, offset)),
     ).fetchall()
     return [
         {
@@ -443,9 +498,9 @@ def get_pipeline_route(route_id: str) -> dict[str, Any] | None:
         """
         SELECT id, name, description, points_json, created_at, updated_at
         FROM pipeline_routes
-        WHERE id = ?
+        WHERE id = ? AND owner_id = ?
         """,
-        (route_id,),
+        (route_id, current_principal()),
     ).fetchone()
     if row is None:
         return None

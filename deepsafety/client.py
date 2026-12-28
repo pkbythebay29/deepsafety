@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import urlencode
 
 import httpx
+
+from deepsafety.net import segment, validate_base_url, validate_path
 
 
 class DeepSafetyClient:
@@ -13,8 +16,9 @@ class DeepSafetyClient:
     want typed endpoint wrappers without interacting with raw URLs manually.
     """
 
-    def __init__(self, base_url: str = "http://127.0.0.1:8000", timeout: float = 30.0):
-        self.base_url = base_url.rstrip("/")
+    def __init__(self, base_url: str = "http://127.0.0.1:8000", timeout: float = 30.0, *, token: str | None = None):
+        self.base_url = validate_base_url(base_url, bool(token))
+        self._token = token
         self.timeout = timeout
 
     def _request(
@@ -23,19 +27,31 @@ class DeepSafetyClient:
         path: str,
         json_body: dict[str, Any] | None = None,
     ) -> Any:
-        with httpx.Client(timeout=self.timeout) as client:
+        if method not in {"GET", "POST", "PATCH", "DELETE"}:
+            raise ValueError("Unsupported API method.")
+        validate_path(path)
+        headers = {"Authorization": f"Bearer {self._token}"} if self._token else {}
+        with httpx.Client(timeout=self.timeout, headers=headers, trust_env=False, follow_redirects=False) as client:
             response = client.request(method, f"{self.base_url}{path}", json=json_body)
             response.raise_for_status()
-            return response.json()
+            return None if response.status_code == 204 else response.json()
 
     def request(self, method: str, path: str, json_body: dict[str, Any] | None = None) -> Any:
         return self._request(method, path, json_body)
 
     def list_models(self, include_planned: bool = True) -> Any:
+        if not isinstance(include_planned, bool):
+            raise ValueError("include_planned must be boolean.")
         return self._request("GET", f"/models?include_planned={str(include_planned).lower()}")
 
     def get_model(self, model_id: str) -> Any:
-        return self._request("GET", f"/models/{model_id}")
+        return self._request("GET", f"/models/{segment(model_id)}")
+
+    def calculate(
+        self, model_id: str, inputs: dict[str, Any], constants: dict[str, Any] | None = None,
+    ) -> Any:
+        return self._request("POST", f"/models/{segment(model_id)}/calculate",
+                             {"inputs": inputs, "constants": constants or {}})
 
     def list_scenarios(
         self,
@@ -44,46 +60,46 @@ class DeepSafetyClient:
         status: str | None = None,
         query: str | None = None,
     ) -> Any:
-        params = [f"page_size={page_size}"]
+        params = {"page_size": str(page_size)}
         if page_token:
-            params.append(f"page_token={page_token}")
+            params["page_token"] = page_token
         if status:
-            params.append(f"status={status}")
+            params["status"] = status
         if query:
-            params.append(f"q={query}")
-        return self._request("GET", f"/scenarios?{'&'.join(params)}")
+            params["q"] = query
+        return self._request("GET", f"/scenarios?{urlencode(params)}")
 
     def create_scenario(self, payload: dict[str, Any]) -> Any:
         return self._request("POST", "/scenarios", payload)
 
     def get_scenario(self, scenario_id: str) -> Any:
-        return self._request("GET", f"/scenarios/{scenario_id}")
+        return self._request("GET", f"/scenarios/{segment(scenario_id)}")
 
     def validate_scenario(self, scenario_id: str) -> Any:
-        return self._request("POST", f"/scenarios/{scenario_id}/validate")
+        return self._request("POST", f"/scenarios/{segment(scenario_id)}/validate")
 
     def list_analyses(self, scenario_id: str | None = None, page_size: int = 50, page_token: str | None = None) -> Any:
-        params = [f"page_size={page_size}"]
+        params = {"page_size": str(page_size)}
         if scenario_id:
-            params.append(f"scenario_id={scenario_id}")
+            params["scenario_id"] = scenario_id
         if page_token:
-            params.append(f"page_token={page_token}")
-        return self._request("GET", f"/analyses?{'&'.join(params)}")
+            params["page_token"] = page_token
+        return self._request("GET", f"/analyses?{urlencode(params)}")
 
     def create_analysis(self, payload: dict[str, Any]) -> Any:
         return self._request("POST", "/analyses", payload)
 
     def get_analysis(self, analysis_id: str) -> Any:
-        return self._request("GET", f"/analyses/{analysis_id}")
+        return self._request("GET", f"/analyses/{segment(analysis_id)}")
 
     def create_simulation(self, payload: dict[str, Any]) -> Any:
         return self._request("POST", "/simulations", payload)
 
     def get_simulation(self, simulation_id: str) -> Any:
-        return self._request("GET", f"/simulations/{simulation_id}")
+        return self._request("GET", f"/simulations/{segment(simulation_id)}")
 
     def get_job(self, job_id: str) -> Any:
-        return self._request("GET", f"/jobs/{job_id}")
+        return self._request("GET", f"/jobs/{segment(job_id)}")
 
     def create_report(self, payload: dict[str, Any]) -> Any:
         return self._request("POST", "/reports", payload)
@@ -95,16 +111,16 @@ class DeepSafetyClient:
         return self._request("GET", "/scenario-catalog")
 
     def list_materials(self, query: str | None = None, page: int = 1, page_size: int = 20) -> Any:
-        suffix = f"?page={page}&pageSize={page_size}"
+        params = {"page": str(page), "pageSize": str(page_size)}
         if query:
-            suffix = f"?q={query}&page={page}&pageSize={page_size}"
-        return self._request("GET", f"/materials{suffix}")
+            params["q"] = query
+        return self._request("GET", f"/materials?{urlencode(params)}")
 
     def get_material(self, material_id: str) -> Any:
-        return self._request("GET", f"/materials/{material_id}")
+        return self._request("GET", f"/materials/{segment(material_id)}")
 
     def get_material_toxicity(self, material_id: str) -> Any:
-        return self._request("GET", f"/materials/{material_id}/toxicity")
+        return self._request("GET", f"/materials/{segment(material_id)}/toxicity")
 
     def convert_concentration(self, payload: dict[str, Any]) -> Any:
         return self._request("POST", "/health/convert-concentration", payload)
@@ -177,17 +193,18 @@ class DeepSafetyClient:
     def get_impact_zones(self, payload: dict[str, Any]) -> Any:
         return self._request("POST", "/gis/impact-zones", payload)
 
-    def list_pipeline_routes(self) -> Any:
-        return self._request("GET", "/gis/pipeline-routes")
+    def list_pipeline_routes(self, offset: int = 0, page_size: int = 25) -> Any:
+        query = urlencode({"offset": offset, "page_size": page_size})
+        return self._request("GET", f"/gis/pipeline-routes?{query}")
 
     def create_pipeline_route(self, payload: dict[str, Any]) -> Any:
         return self._request("POST", "/gis/pipeline-routes", payload)
 
     def get_pipeline_route(self, route_id: str) -> Any:
-        return self._request("GET", f"/gis/pipeline-routes/{route_id}")
+        return self._request("GET", f"/gis/pipeline-routes/{segment(route_id)}")
 
     def evaluate_pipeline_route(self, route_id: str, payload: dict[str, Any]) -> Any:
-        return self._request("POST", f"/gis/pipeline-routes/{route_id}/evaluate", payload)
+        return self._request("POST", f"/gis/pipeline-routes/{segment(route_id)}/evaluate", payload)
 
     def get_pipeline_route_impact_zones(self, route_id: str, payload: dict[str, Any]) -> Any:
-        return self._request("POST", f"/gis/pipeline-routes/{route_id}/impact-zones", payload)
+        return self._request("POST", f"/gis/pipeline-routes/{segment(route_id)}/impact-zones", payload)

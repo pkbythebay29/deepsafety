@@ -2,13 +2,25 @@ from __future__ import annotations
 
 import math
 import uuid
+from threading import Lock
 from typing import Any
+
+from deepsafety.security import current_principal
 
 from deepsafety.catalog import ModelInputError
 from deepsafety.dispersion_service import solve_dispersion_model
 
 
-DISPERSION_RESULTS: dict[str, dict[str, Any]] = {}
+_RESULTS: dict[tuple[str, str], dict[str, Any]] = {}
+_RESULTS_LOCK = Lock()
+
+
+def _get_result(result_id: str) -> dict[str, Any]:
+    with _RESULTS_LOCK:
+        stored = _RESULTS.get((current_principal(), result_id))
+    if stored is None:
+        raise ModelInputError("Dispersion result was not found.")
+    return stored
 
 
 def _grid_points(grid: dict[str, Any]) -> list[tuple[float, float, float]]:
@@ -19,11 +31,17 @@ def _grid_points(grid: dict[str, Any]) -> list[tuple[float, float, float]]:
     z = float(grid.get("z", 0.0))
     dx = max(float(grid.get("dx", max(x_max - x_min, 1.0) or 1.0)), 1.0)
     dy = max(float(grid.get("dy", max(y_max - y_min, 1.0) or 1.0)), 1.0)
+    if (not all(math.isfinite(v) for v in (x_min, x_max, y_min, y_max, z, dx, dy))
+            or x_min > x_max or y_min > y_max
+            or float(grid.get("dx", 1)) <= 0 or float(grid.get("dy", 1)) <= 0):
+        raise ModelInputError("Invalid receptor grid.")
     points: list[tuple[float, float, float]] = []
     x = x_min
     while x <= x_max + 1e-9:
         y = y_min
         while y <= y_max + 1e-9:
+            if len(points) >= 10_000 or x + dx == x or y + dy == y:
+                raise ModelInputError("Grid is too large or step is too small.")
             points.append((x, y, z))
             y += dy
         x += dx
@@ -33,7 +51,10 @@ def _grid_points(grid: dict[str, Any]) -> list[tuple[float, float, float]]:
 def _store_dispersion_result(result: dict[str, Any]) -> dict[str, Any]:
     result_id = str(uuid.uuid4())
     stored = {"resultId": result_id, **result}
-    DISPERSION_RESULTS[result_id] = stored
+    with _RESULTS_LOCK:
+        if len(_RESULTS) >= 32:
+            _RESULTS.pop(next(iter(_RESULTS)))
+        _RESULTS[(current_principal(), result_id)] = stored
     return stored
 
 
@@ -149,11 +170,9 @@ def run_dense_gas(payload: dict[str, Any]) -> dict[str, Any]:
 def get_isopleth(payload: dict[str, Any]) -> dict[str, Any]:
     result_id = str(payload.get("dispersionResultId", ""))
     threshold = float(payload.get("threshold", 0.0))
-    if result_id not in DISPERSION_RESULTS:
-        raise ModelInputError("Dispersion result was not found.")
     if threshold <= 0:
         raise ModelInputError("Input 'threshold' must be greater than zero.")
-    result = DISPERSION_RESULTS[result_id]
+    result = _get_result(result_id)
     exceeding = [item for item in result["concentrations"] if float(item["concentration"]) >= threshold]
     if not exceeding:
         return {"boundary": [], "maxDistance": 0.0, "maxWidth": 0.0, "area": 0.0}
@@ -174,10 +193,10 @@ def get_isopleth(payload: dict[str, Any]) -> dict[str, Any]:
 def evaluate_toxic_endpoints(payload: dict[str, Any]) -> dict[str, Any]:
     result_id = str(payload.get("dispersionResultId", ""))
     criteria = payload.get("criteria", [])
-    if result_id not in DISPERSION_RESULTS:
-        raise ModelInputError("Dispersion result was not found.")
-    result = DISPERSION_RESULTS[result_id]
+    result = _get_result(result_id)
     response = []
+    if not isinstance(criteria, list) or len(criteria) > 100:
+        raise ModelInputError("Expected up to 100 criteria.")
     for criterion in criteria:
         value = float(criterion["value"])
         exceeded = [item for item in result["concentrations"] if float(item["concentration"]) >= value]

@@ -2,13 +2,29 @@ from __future__ import annotations
 
 from typing import Any
 
+from deepsafety.catalog import ModelInputError
+
+
+def _items(payload: dict[str, Any], key: str) -> list[Any]:
+    values = payload.get(key, [])
+    if not isinstance(values, list) or len(values) > 500 or any(len(str(v)) > 500 for v in values):
+        raise ModelInputError("Invalid study item list.")
+    return values
+
+
+def _process(payload: dict[str, Any]) -> str:
+    process = payload.get("processId", "process")
+    if not isinstance(process, str) or len(process) > 200:
+        raise ModelInputError("Invalid process ID.")
+    return process
+
 
 def run_checklist(payload: dict[str, Any]) -> dict[str, Any]:
     findings = []
-    for item in payload.get("checklistItems", []):
+    for item in _items(payload, "checklistItems"):
         findings.append(
             {
-                "nodeOrArea": payload.get("processId", "process"),
+                "nodeOrArea": _process(payload),
                 "deviationOrIssue": str(item),
                 "causes": ["Checklist item requires confirmation or evidence."],
                 "consequences": ["Unknown until verified."],
@@ -22,7 +38,7 @@ def run_checklist(payload: dict[str, Any]) -> dict[str, Any]:
 def run_safety_review(payload: dict[str, Any]) -> dict[str, Any]:
     findings = [
         {
-            "nodeOrArea": payload.get("processId", "process"),
+            "nodeOrArea": _process(payload),
             "deviationOrIssue": f"Safety review scope: {payload.get('scope', 'general')}",
             "causes": ["Formal review of scope, participants, and existing protections."],
             "consequences": ["Gaps can remain hidden without structured review."],
@@ -35,10 +51,10 @@ def run_safety_review(payload: dict[str, Any]) -> dict[str, Any]:
 
 def run_inherent_safety_review(payload: dict[str, Any]) -> dict[str, Any]:
     findings = []
-    for strategy in payload.get("strategies", []):
+    for strategy in _items(payload, "strategies"):
         findings.append(
             {
-                "nodeOrArea": payload.get("processId", "process"),
+                "nodeOrArea": _process(payload),
                 "deviationOrIssue": f"Inherent safety strategy review: {strategy}",
                 "causes": ["Process design may not yet apply the selected inherent safety principle."],
                 "consequences": ["Hazards remain dependent on add-on safeguards."],
@@ -51,12 +67,16 @@ def run_inherent_safety_review(payload: dict[str, Any]) -> dict[str, Any]:
 
 def run_preliminary_hazard_analysis(payload: dict[str, Any]) -> dict[str, Any]:
     findings = []
-    for hazard in payload.get("hazards", []):
+    hazards = _items(payload, "hazards")
+    causes = [str(item) for item in _items(payload, "causes")]
+    if len(hazards) * len(causes) > 5000:
+        raise ModelInputError("Too many study combinations.")
+    for hazard in hazards:
         findings.append(
             {
-                "nodeOrArea": payload.get("processId", "process"),
+                "nodeOrArea": _process(payload),
                 "deviationOrIssue": hazard,
-                "causes": [str(item) for item in payload.get("causes", [])] or ["Cause not yet specified."],
+                "causes": causes or ["Cause not yet specified."],
                 "consequences": ["Potential major process upset or release."],
                 "safeguards": ["Preliminary review only."],
                 "recommendations": ["Escalate significant hazards into a detailed hazard study."],
@@ -81,8 +101,11 @@ def run_relative_ranking(payload: dict[str, Any]) -> dict[str, Any]:
 
 def run_hazop(payload: dict[str, Any]) -> dict[str, Any]:
     findings = []
-    guidewords = [str(item) for item in payload.get("guidewords", [])] or ["more", "less", "none"]
-    for node in payload.get("nodes", []):
+    guidewords = [str(item) for item in _items(payload, "guidewords")] or ["more", "less", "none"]
+    nodes = _items(payload, "nodes")
+    if len(nodes) * len(guidewords) > 5000:
+        raise ModelInputError("Too many study combinations.")
+    for node in nodes:
         for guideword in guidewords:
             findings.append(
                 {
@@ -99,7 +122,7 @@ def run_hazop(payload: dict[str, Any]) -> dict[str, Any]:
 
 def run_fmea(payload: dict[str, Any]) -> dict[str, Any]:
     findings = []
-    for item in payload.get("equipmentItems", []):
+    for item in _items(payload, "equipmentItems"):
         findings.append(
             {
                 "nodeOrArea": str(item),
@@ -115,13 +138,13 @@ def run_fmea(payload: dict[str, Any]) -> dict[str, Any]:
 
 def run_what_if(payload: dict[str, Any], checklist_items: list[str] | None = None) -> dict[str, Any]:
     findings = []
-    prompts = [str(item) for item in payload.get("prompts", [])]
+    prompts = [str(item) for item in _items(payload, "prompts")]
     if checklist_items:
         prompts.extend(checklist_items)
     for prompt in prompts:
         findings.append(
             {
-                "nodeOrArea": payload.get("processId", "process"),
+                "nodeOrArea": _process(payload),
                 "deviationOrIssue": prompt,
                 "causes": ["What-if prompt raised for review."],
                 "consequences": ["Outcome depends on safeguards and operating context."],

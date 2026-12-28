@@ -66,9 +66,10 @@
           <div class="code-block">
             <pre><code>pip install deepsafety
 
+import os
 from deepsafety import DeepSafetyClient
 
-client = DeepSafetyClient("http://127.0.0.1:8000")
+client = DeepSafetyClient("http://127.0.0.1:8000", token=os.environ["DEEPSAFETY_API_TOKEN"])
 materials = client.list_materials("gasoline")
 scenario = client.create_scenario({
     "name": "Gasoline storage case",

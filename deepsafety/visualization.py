@@ -49,6 +49,8 @@ def _build_heatmap(payload: dict[str, object]) -> dict[str, object]:
     source = payload["source"]
     x_distances = payload.get("x_distances_m", [50, 100, 200, 400, 800])
     y_offsets = payload.get("y_offsets_m", [-200, -100, -50, 0, 50, 100, 200])
+    if not isinstance(x_distances, list) or not isinstance(y_offsets, list) or len(x_distances) * len(y_offsets) > 10_000:
+        raise ModelInputError("Invalid heatmap grid.")
     points = []
     for distance in x_distances:
         for offset in y_offsets:
@@ -89,6 +91,8 @@ def _build_risk_contours(payload: dict[str, object]) -> dict[str, object]:
             {"role": "source", "label": source.get("label", "Source")},
         )
     ]
+    if not isinstance(zones, list) or len(zones) > 100:
+        raise ModelInputError("Invalid zone list.")
     for zone in zones:
         features.append(
             circle_polygon(
@@ -115,6 +119,8 @@ def _build_time_evolution(payload: dict[str, object]) -> dict[str, object]:
     source = payload["source"]
     max_radius = float(payload.get("max_radius_m", 500.0))
     steps = int(payload.get("steps", 5))
+    if steps > 500:
+        raise ModelInputError("Too many visualization steps.")
     if steps <= 0:
         raise ModelInputError("Input 'steps' must be greater than zero.")
 
