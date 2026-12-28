@@ -17,11 +17,36 @@ const resetMapButton = document.getElementById("resetMap");
 const resultsContainer = document.getElementById("results");
 const modelDocsContainer = document.getElementById("modelDocs");
 
-const storedApiBase =
-  window.localStorage.getItem("deepsafety-api-base") ||
-  window.DeepSafetyBrowserApi?.defaultBaseUrl ||
-  "browser://local";
-apiBaseInput.value = storedApiBase;
+const apiTokenInput = document.getElementById("apiToken");
+apiBaseInput.value = "browser://local";
+let connectedBase = apiBaseInput.value;
+let apiToken = "";
+
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, (char) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  })[char]);
+}
+
+function referenceLink(value) {
+  if (!value) return "";
+  try {
+    const url = new URL(value);
+    if (url.protocol === "https:" && !url.username && !url.password) {
+      return ` (<a href="${escapeHtml(url.href)}" target="_blank" rel="noreferrer">link</a>)`;
+    }
+  } catch {
+    return "";
+  }
+  return "";
+}
+
+function apiId(value) {
+  if (typeof value !== "string" || !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(value)) {
+    throw new Error("Invalid API resource ID.");
+  }
+  return value;
+}
 
 const state = {
   mapMode: "pipeline",
@@ -35,7 +60,6 @@ const state = {
   zoneLayers: [],
   overlayLayer: null,
   modelsByScenario: {},
-  signPhotoDataUrl: null,
 };
 
 const map = L.map("map", { zoomControl: false }).setView([51.505, -0.09], 5);
@@ -49,11 +73,11 @@ function apiBase() {
 }
 
 function isBrowserLocalMode() {
-  return apiBase().startsWith("browser://");
+  return apiBase() === "browser://local";
 }
 
 function setStatus(message) {
-  resultsContainer.innerHTML = `<div class="status">${message}</div>`;
+  resultsContainer.innerHTML = `<div class="status">${escapeHtml(message)}</div>`;
 }
 
 function getScenarioConfig(type) {
@@ -264,22 +288,48 @@ map.on("click", (event) => {
   setStatus(`Added receptor ${state.receptorMarkers.length}. You can keep dropping pins or run the scenario.`);
 });
 
+apiBaseInput.addEventListener("input", () => {
+  connectedBase = "";
+  apiToken = "";
+  apiTokenInput.value = "";
+  state.pipelineRouteId = null;
+});
+
 function saveApiBase() {
-  window.localStorage.setItem("deepsafety-api-base", apiBase());
-  setStatus(`Saved API base URL: ${apiBase()}`);
+  const base = apiBase();
+  try {
+    if (!isBrowserLocalMode()) {
+      const url = new URL(base);
+      const local = url.protocol === "http:" && ["localhost", "127.0.0.1"].includes(url.hostname);
+      if (!/^https?:\/\//i.test(base) || (!local && url.protocol !== "https:") || url.username || url.password ||
+          /[?#\\\s]/.test(base) || !apiTokenInput.value.trim()) {
+        throw new Error();
+      }
+    }
+  } catch {
+    setStatus("Use browser://local or a trusted HTTPS API with a token. HTTP is limited to loopback.");
+    return;
+  }
+  apiToken = isBrowserLocalMode() ? "" : apiTokenInput.value.trim();
+  apiTokenInput.value = "";
+  connectedBase = base;
+  state.pipelineRouteId = null;
+  setStatus("Applied API settings for this tab.");
   hydrateScenarioModels();
 }
 
 async function fetchJson(path, options = {}) {
+  if (connectedBase !== apiBase()) throw new Error("Apply the API settings first.");
   if (isBrowserLocalMode()) {
     const body = options.body ? JSON.parse(options.body) : undefined;
     return window.DeepSafetyBrowserApi.request(options.method || "GET", path, body);
   }
-  const response = await fetch(`${apiBase()}${path}`, options);
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(text || `Request failed with status ${response.status}`);
-  }
+  const response = await fetch(`${connectedBase}${path}`, {
+    ...options,
+    headers: { ...options.headers, Authorization: `Bearer ${apiToken}` },
+    redirect: "error", credentials: "omit", referrerPolicy: "no-referrer",
+  });
+  if (!response.ok) throw new Error(`Request failed with status ${response.status}`);
   return response.json();
 }
 
@@ -304,7 +354,7 @@ function populateModels() {
     .filter((model) => model.status === "implemented")
     .map(
       (model) =>
-        `<option value="${model.id}" ${model.id === scenario.default_model_id ? "selected" : ""}>${model.name}</option>`,
+        `<option value="${escapeHtml(model.id)}" ${model.id === scenario.default_model_id ? "selected" : ""}>${escapeHtml(model.name)}</option>`,
     )
     .join("");
 
@@ -375,7 +425,7 @@ async function renderModelDocs() {
   }
 
   try {
-    const model = await fetchJson(`/models/${modelId}`);
+    const model = await fetchJson(`/models/${apiId(modelId)}`);
     const equationTooltip =
       model.equations.length > 0 ? model.equations.join(" | ") : "No equations documented.";
     const constantTooltip =
@@ -393,11 +443,11 @@ async function renderModelDocs() {
             .map((reference) => `${reference.title}${reference.notes ? `: ${reference.notes}` : ""}`)
             .join(" | ")
         : "Source references are not listed for this model yet.";
-    const equations = model.equations.map((equation) => `<li>${equation}</li>`).join("");
+    const equations = model.equations.map((equation) => `<li>${escapeHtml(equation)}</li>`).join("");
     const constants = model.constants
       .map(
         (constant) =>
-          `<li>${constant.name}: <strong>${constant.value}</strong> ${constant.unit} - ${constant.description} (${constant.source})</li>`,
+          `<li>${escapeHtml(constant.name)}: <strong>${escapeHtml(constant.value)}</strong> ${escapeHtml(constant.unit)} - ${escapeHtml(constant.description)} (${escapeHtml(constant.source)})</li>`,
       )
       .join("");
     const references =
@@ -405,18 +455,18 @@ async function renderModelDocs() {
         ? model.references
             .map(
               (reference) =>
-                `<li>${reference.title}${reference.notes ? ` - ${reference.notes}` : ""}${reference.url ? ` (<a href="${reference.url}" target="_blank" rel="noreferrer">link</a>)` : ""}</li>`,
+                `<li>${escapeHtml(reference.title)}${reference.notes ? ` - ${escapeHtml(reference.notes)}` : ""}${referenceLink(reference.url)}</li>`,
             )
             .join("")
         : "<li>No explicit references listed for this model yet.</li>";
     modelDocsContainer.innerHTML = `
       <article class="doc-card">
-        <h3>${model.name}</h3>
-        <p class="result-meta">${model.summary}</p>
+        <h3>${escapeHtml(model.name)}</h3>
+        <p class="result-meta">${escapeHtml(model.summary)}</p>
         <div class="detail-chip-row">
-          <span class="detail-chip" title="${equationTooltip.replace(/"/g, "&quot;")}">Equation details</span>
-          <span class="detail-chip" title="${constantTooltip.replace(/"/g, "&quot;")}">Constant details</span>
-          <span class="detail-chip" title="${referenceTooltip.replace(/"/g, "&quot;")}">Data source details</span>
+          <span class="detail-chip" title="${escapeHtml(equationTooltip)}">Equation details</span>
+          <span class="detail-chip" title="${escapeHtml(constantTooltip)}">Constant details</span>
+          <span class="detail-chip" title="${escapeHtml(referenceTooltip)}">Data source details</span>
         </div>
         <h4>Equations</h4>
         <ul class="equation-list">${equations || "<li>No equations documented yet.</li>"}</ul>
@@ -427,7 +477,7 @@ async function renderModelDocs() {
       </article>
     `;
   } catch (error) {
-    modelDocsContainer.innerHTML = `<div class="status">${error.message}</div>`;
+    modelDocsContainer.innerHTML = `<div class="status">${escapeHtml(error.message)}</div>`;
   }
 }
 
@@ -458,7 +508,7 @@ function renderZoneLayers(payload) {
       }).addTo(map);
       if (feature.properties && feature.properties.label) {
         layer.bindTooltip(
-          `${feature.properties.label}: ${Number(feature.properties.radius_m || 0).toFixed(1)} m`,
+          `${escapeHtml(feature.properties.label)}: ${Number(feature.properties.radius_m || 0).toFixed(1)} m`,
           { sticky: true },
         );
       }
@@ -546,7 +596,7 @@ async function runScenario() {
     const pipelineRouteId =
       scenarioTypeSelect.value === "leak" ? await ensurePipelineRoute() : null;
     const scenarioPath = pipelineRouteId
-      ? `/gis/pipeline-routes/${pipelineRouteId}/evaluate`
+      ? `/gis/pipeline-routes/${apiId(pipelineRouteId)}/evaluate`
       : "/gis/scenarios/evaluate";
     const result = await fetchJson(scenarioPath, {
       method: "POST",
@@ -562,12 +612,12 @@ async function runScenario() {
     renderResultsMarkup(
       result.receptors.map((receptor) => {
         const outputRows = Object.entries(receptor.outputs)
-          .map(([key, value]) => `<li>${key}: <strong>${value}</strong></li>`)
+          .map(([key, value]) => `<li>${escapeHtml(key)}: <strong>${escapeHtml(value)}</strong></li>`)
           .join("");
         return `
           <article class="result-card">
-            <h3>${receptor.label || receptor.id}</h3>
-            <p class="result-meta">Distance: ${receptor.distance_m} m</p>
+            <h3>${escapeHtml(receptor.label || receptor.id)}</h3>
+            <p class="result-meta">Distance: ${escapeHtml(receptor.distance_m)} m</p>
             <ul class="result-meta">${outputRows}</ul>
           </article>
         `;
@@ -628,7 +678,7 @@ async function runImpactZones() {
     const pipelineRouteId =
       scenarioTypeSelect.value === "leak" ? await ensurePipelineRoute() : null;
     const impactPath = pipelineRouteId
-      ? `/gis/pipeline-routes/${pipelineRouteId}/impact-zones`
+      ? `/gis/pipeline-routes/${apiId(pipelineRouteId)}/impact-zones`
       : "/gis/impact-zones";
     const result = await fetchJson(impactPath, {
       method: "POST",
@@ -641,11 +691,11 @@ async function runImpactZones() {
       result.zones.map(
         (zone, index) => `
           <article class="result-card">
-            <h3>Ring ${index + 1}: ${zone.label}</h3>
+            <h3>Ring ${index + 1}: ${escapeHtml(zone.label)}</h3>
             <p class="result-meta">Radius: ${zone.radius_m.toFixed(2)} m</p>
             <p class="result-meta">Area: ${zone.area_m2.toFixed(2)} m^2</p>
-            <p class="result-meta">Threshold: ${zone.threshold} ${zone.unit}</p>
-            <p class="result-meta">Effect meaning: ${(payload.criteria[index] && payload.criteria[index].effect) || "Consequence screening ring"}</p>
+            <p class="result-meta">Threshold: ${escapeHtml(zone.threshold)} ${escapeHtml(zone.unit)}</p>
+            <p class="result-meta">Effect meaning: ${escapeHtml((payload.criteria[index] && payload.criteria[index].effect) || "Consequence screening ring")}</p>
           </article>
         `,
       ),
@@ -661,6 +711,10 @@ function handleMapUpload(event) {
     return;
   }
 
+  if (!["image/png", "image/jpeg", "image/webp"].includes(file.type) || file.size > 8388608) {
+    setStatus("Choose a PNG, JPEG or WebP file up to 8 MiB.");
+    return;
+  }
   const reader = new FileReader();
   reader.onload = () => {
     if (state.overlayLayer) {
@@ -675,18 +729,23 @@ function handleMapUpload(event) {
 }
 
 function handleSignPhotoUpload(event) {
+  const preview = document.getElementById("signPreview");
   const [file] = event.target.files || [];
-  if (!file) {
-    state.signPhotoDataUrl = null;
+  preview.hidden = true;
+  preview.removeAttribute("src");
+  if (!file) return;
+  if (!["image/png", "image/jpeg", "image/webp"].includes(file.type) || file.size > 8388608) {
+    setStatus("Choose a PNG, JPEG or WebP file up to 8 MiB.");
     return;
   }
-
   const reader = new FileReader();
   reader.onload = () => {
-    state.signPhotoDataUrl = reader.result;
-    setStatus("Sign photo loaded. Add sign text or OCR and run sign analysis.");
+    if (file !== signPhotoInput.files[0]) return;
+    preview.src = reader.result;
+    preview.hidden = false;
   };
   reader.readAsDataURL(file);
+  setStatus("Photo selected locally. Enter sign text or OCR output for classification.");
 }
 
 async function analyzeSign() {
@@ -698,12 +757,6 @@ async function analyzeSign() {
       stability_class: parseInputs().stability_class || "D",
       wind_speed_m_s: parseInputs().u || 3.0,
     };
-    if (state.signPhotoDataUrl) {
-      const [header, base64] = String(state.signPhotoDataUrl).split(",", 2);
-      payload.image_base64 = base64 || "";
-      payload.image_media_type = header?.match(/data:(.*?);base64/)?.[1] || "image/jpeg";
-    }
-
     const result = await fetchJson("/signs/analyze", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -720,12 +773,12 @@ async function analyzeSign() {
       `
         <article class="result-card">
           <h3>Sign analysis</h3>
-          <p class="result-meta">Type: ${result.sign_type}</p>
-          <p class="result-meta">Confidence: ${result.confidence}</p>
-          <p class="result-meta">Asset: ${result.asset_type}</p>
-          <p class="result-meta">Hazards: ${result.hazard_classes.join(", ")}</p>
-          <p class="result-meta">Matched terms: ${result.matched_terms.join(", ") || "none"}</p>
-          <p class="result-meta">Next inputs: ${result.required_parameters.map((item) => item.name).join(", ")}</p>
+          <p class="result-meta">Type: ${escapeHtml(result.sign_type)}</p>
+          <p class="result-meta">Confidence: ${escapeHtml(result.confidence)}</p>
+          <p class="result-meta">Asset: ${escapeHtml(result.asset_type)}</p>
+          <p class="result-meta">Hazards: ${escapeHtml(result.hazard_classes.join(", "))}</p>
+          <p class="result-meta">Matched terms: ${escapeHtml(result.matched_terms.join(", ") || "none")}</p>
+          <p class="result-meta">Next inputs: ${escapeHtml(result.required_parameters.map((item) => item.name).join(", "))}</p>
         </article>
       `,
     ]);

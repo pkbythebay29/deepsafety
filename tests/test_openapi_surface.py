@@ -1,9 +1,7 @@
-from fastapi.testclient import TestClient
-
-from deepsafety.api import create_app
+from tests.support import authenticated_client
 
 
-client = TestClient(create_app())
+client = authenticated_client()
 
 
 def test_material_endpoints_expose_foundational_data() -> None:

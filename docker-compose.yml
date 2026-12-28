@@ -4,7 +4,15 @@ services:
       context: .
       dockerfile: Dockerfile
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
-      - PYTHONDONTWRITEBYTECODE=1
-      - PYTHONUNBUFFERED=1
+      - DEEPSAFETY_API_KEYS
+      - DEEPSAFETY_ALLOWED_HOSTS
+      - DEEPSAFETY_CORS_ORIGINS
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - study-data:/home/deepsafety
+volumes:
+  study-data:

@@ -7,12 +7,30 @@ import random
 import sqlite3
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Callable, Literal
+from functools import wraps
+from typing import Annotated, Any, Callable, Literal
 
 from fastapi import APIRouter, Body, Header, HTTPException, Query, Response
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
 
 from deepsafety.data_access import get_connection
+from deepsafety.security import SafeRoute, require_principal, bounded_json
+
+MAX_ITERATIONS = 10_000
+MAX_SCENARIO_INPUTS = 200
+MAX_HEATMAP_CELLS = 10_000
+
+Name = Annotated[str, Field(min_length=1, max_length=200)]
+LongText = Annotated[str, Field(max_length=10_000)]
+ShortText = Annotated[str, Field(max_length=200)]
+Identifier = Annotated[str, Field(min_length=1, max_length=64)]
+FiniteFloat = Annotated[float, Field(allow_inf_nan=False)]
+
+
+JsonObject = Annotated[dict[str, Any], AfterValidator(bounded_json)]
+ScenarioInputs = Annotated[dict[str, Any], Field(max_length=MAX_SCENARIO_INPUTS), AfterValidator(bounded_json)]
+Tags = Annotated[list[ShortText], Field(max_length=50)]
+OutputNames = Annotated[list[ShortText], Field(max_length=50)]
 
 
 ScenarioStatus = Literal["draft", "active", "archived"]
@@ -105,7 +123,7 @@ class Job(ResourceMetadata):
 
 class ModelProfile(BaseModel):
     domain: ModelDomain
-    submodels: list[str] = Field(default_factory=list)
+    submodels: OutputNames = Field(default_factory=list)
     units_system: UnitsSystem = "si"
 
 
@@ -121,27 +139,27 @@ class Scenario(ResourceMetadata):
 
 
 class ScenarioCreateRequest(BaseModel):
-    name: str
-    description: str | None = None
+    name: Name
+    description: LongText | None = None
     model_profile: ModelProfile
     scenario_mode: ScenarioMode = "deterministic"
-    inputs: dict[str, Any] = Field(default_factory=dict)
-    tags: list[str] = Field(default_factory=list)
+    inputs: ScenarioInputs = Field(default_factory=dict)
+    tags: Tags = Field(default_factory=list)
 
 
 class ScenarioPatchRequest(BaseModel):
-    name: str | None = None
-    description: str | None = None
-    tags: list[str] | None = None
+    name: Name | None = None
+    description: LongText | None = None
+    tags: Tags | None = None
     status: ScenarioStatus | None = None
-    inputs: dict[str, Any] | None = None
-    notes: str | None = None
+    inputs: ScenarioInputs | None = None
+    notes: LongText | None = None
     model_profile: ModelProfile | None = None
     scenario_mode: ScenarioMode | None = None
 
 
 class ScenarioCloneRequest(BaseModel):
-    name: str | None = None
+    name: Name | None = None
     include_tags: bool = True
 
 
@@ -159,6 +177,7 @@ class ScenarioListResponse(BaseModel):
 
 class ScenarioVersionListResponse(BaseModel):
     items: list[Scenario] = Field(default_factory=list)
+    pagination: Pagination | None = None
 
 
 class Analysis(ResourceMetadata):
@@ -170,9 +189,9 @@ class Analysis(ResourceMetadata):
 
 
 class AnalysisCreateRequest(BaseModel):
-    scenario_id: str
+    scenario_id: Identifier
     analysis_type: AnalysisType
-    outputs_of_interest: list[str] = Field(default_factory=list)
+    outputs_of_interest: OutputNames = Field(default_factory=list)
 
 
 class AnalysisListResponse(BaseModel):
@@ -182,13 +201,13 @@ class AnalysisListResponse(BaseModel):
 
 class SamplingSpec(BaseModel):
     method: SamplingMethod
-    iterations: int = Field(ge=1)
+    iterations: int = Field(ge=1, le=MAX_ITERATIONS)
     seed: int | None = None
 
 
 class CorrelationSpec(BaseModel):
-    a: str
-    b: str
+    a: ShortText
+    b: ShortText
     rho: float = Field(ge=-1, le=1)
 
 
@@ -213,9 +232,9 @@ class Simulation(ResourceMetadata):
 
 
 class SimulationCreateRequest(BaseModel):
-    scenario_id: str
-    outputs_of_interest: list[str] = Field(default_factory=list)
-    correlations: list[CorrelationSpec] = Field(default_factory=list)
+    scenario_id: Identifier
+    outputs_of_interest: OutputNames = Field(default_factory=list)
+    correlations: list[CorrelationSpec] = Field(max_length=100, default_factory=list)
     sampling: SamplingSpec
     retain_samples: bool = False
 
@@ -252,16 +271,16 @@ class SensitivityResult(BaseModel):
 
 class HeatmapSource(BaseModel):
     type: HeatmapSourceType
-    id: str
+    id: Identifier
 
 
 class HeatmapGrid(BaseModel):
-    x_min: float
-    x_max: float
-    y_min: float
-    y_max: float
-    dx: float
-    dy: float
+    x_min: FiniteFloat
+    x_max: FiniteFloat
+    y_min: FiniteFloat
+    y_max: FiniteFloat
+    dx: float = Field(gt=0, allow_inf_nan=False)
+    dy: float = Field(gt=0, allow_inf_nan=False)
 
 
 class HeatmapCell(BaseModel):
@@ -295,9 +314,9 @@ class Heatmap(ResourceMetadata):
 class HeatmapCreateRequest(BaseModel):
     source: HeatmapSource
     heatmap_type: HeatmapType
-    metric: str
-    threshold_value: float | None = None
-    percentile: float | None = None
+    metric: ShortText
+    threshold_value: FiniteFloat | None = None
+    percentile: FiniteFloat | None = None
     grid: HeatmapGrid | None = None
 
 
@@ -313,20 +332,20 @@ class FaultTree(ResourceMetadata):
 
 
 class FaultTreeCreateRequest(BaseModel):
-    name: str
-    description: str | None = None
-    root: dict[str, Any]
+    name: Name
+    description: LongText | None = None
+    root: JsonObject
 
 
 class FaultTreePatchRequest(BaseModel):
-    name: str | None = None
-    description: str | None = None
-    root: dict[str, Any] | None = None
+    name: Name | None = None
+    description: LongText | None = None
+    root: JsonObject | None = None
 
 
 class FaultTreeEvaluateRequest(BaseModel):
     mode: FaultTreeMode
-    iterations: int | None = Field(default=None, ge=1)
+    iterations: int | None = Field(default=None, ge=1, le=MAX_ITERATIONS)
 
 
 class FaultTreeListResponse(BaseModel):
@@ -346,17 +365,17 @@ class Moc(ResourceMetadata):
 
 
 class MocCreateRequest(BaseModel):
-    title: str
-    description: str | None = None
+    title: Name
+    description: LongText | None = None
     change_type: MocChangeType
-    baseline_scenario_id: str | None = None
-    proposed_scenario_id: str | None = None
+    baseline_scenario_id: Identifier | None = None
+    proposed_scenario_id: Identifier | None = None
 
 
 class MocPatchRequest(BaseModel):
-    title: str | None = None
-    description: str | None = None
-    proposed_scenario_id: str | None = None
+    title: Name | None = None
+    description: LongText | None = None
+    proposed_scenario_id: Identifier | None = None
 
 
 class MocScreenRequest(BaseModel):
@@ -371,7 +390,7 @@ class MocScreenRequest(BaseModel):
             "procedures",
             "controls",
         ]
-    ] = Field(default_factory=list)
+    ] = Field(default_factory=list, max_length=7)
 
 
 class MocScreenResult(BaseModel):
@@ -381,15 +400,15 @@ class MocScreenResult(BaseModel):
 
 
 class MocDeltaAnalysisRequest(BaseModel):
-    baseline_scenario_id: str
-    proposed_scenario_id: str
+    baseline_scenario_id: Identifier
+    proposed_scenario_id: Identifier
     analysis_type: AnalysisType = "integrated_consequence"
-    outputs_of_interest: list[str] = Field(default_factory=list)
+    outputs_of_interest: OutputNames = Field(default_factory=list)
 
 
 class MocApprovalRequest(BaseModel):
     decision: MocDecision
-    comment: str | None = None
+    comment: LongText | None = None
 
 
 class MocApproval(ResourceMetadata):
@@ -408,26 +427,27 @@ class MocAction(ResourceMetadata):
 
 
 class MocActionCreateRequest(BaseModel):
-    title: str
-    description: str | None = None
-    owner: str | None = None
-    due_date: str | None = None
+    title: Name
+    description: LongText | None = None
+    owner: ShortText | None = None
+    due_date: ShortText | None = None
 
 
 class MocActionPatchRequest(BaseModel):
-    title: str | None = None
-    description: str | None = None
-    owner: str | None = None
-    due_date: str | None = None
+    title: Name | None = None
+    description: LongText | None = None
+    owner: ShortText | None = None
+    due_date: ShortText | None = None
     status: MocActionStatus | None = None
 
 
 class MocActionListResponse(BaseModel):
     items: list[MocAction] = Field(default_factory=list)
+    pagination: Pagination | None = None
 
 
 class MocCloseRequest(BaseModel):
-    verification_notes: str | None = None
+    verification_notes: LongText | None = None
 
 
 class MocListResponse(BaseModel):
@@ -446,7 +466,7 @@ class Report(ResourceMetadata):
 class ReportCreateRequest(BaseModel):
     report_type: ReportType
     source_type: ReportSourceType
-    source_id: str
+    source_id: Identifier
     format: Literal["pdf", "docx", "json"] = "pdf"
 
 
@@ -463,7 +483,7 @@ def _new_resource_id(prefix: str) -> str:
 
 
 def _json_dumps(payload: Any) -> str:
-    return json.dumps(payload, separators=(",", ":"), sort_keys=True)
+    return json.dumps(payload, allow_nan=False, separators=(",", ":"), sort_keys=True)
 
 
 def _json_loads(payload: str | None, default: Any) -> Any:
@@ -476,7 +496,9 @@ def _page_offset(page_token: str | None) -> int:
     if not page_token:
         return 0
     try:
-        return max(int(page_token), 0)
+        if not page_token.isdecimal() or len(page_token) > 12:
+            raise ValueError
+        return int(page_token)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="Invalid page_token.") from exc
 
@@ -504,6 +526,10 @@ def _check_if_match(current_etag: str, if_match: str | None) -> None:
         _http_conflict("If-Match precondition failed.")
 
 
+def _idempotency_scope(scope: str) -> str:
+    return f"{require_principal()}:{scope}"
+
+
 def _record_idempotent_response(
     connection: sqlite3.Connection,
     scope: str,
@@ -519,9 +545,8 @@ def _record_idempotent_response(
         INSERT OR REPLACE INTO idempotency_keys (scope, idempotency_key, resource_id, response_json, status_code)
         VALUES (?, ?, ?, ?, ?)
         """,
-        (scope, idempotency_key, resource_id, _json_dumps(response_body), status_code),
+        (_idempotency_scope(scope), idempotency_key, resource_id, _json_dumps(response_body), status_code),
     )
-    connection.commit()
 
 
 def _replay_idempotent_response(
@@ -537,7 +562,7 @@ def _replay_idempotent_response(
         FROM idempotency_keys
         WHERE scope = ? AND idempotency_key = ?
         """,
-        (scope, idempotency_key),
+        (_idempotency_scope(scope), idempotency_key),
     ).fetchone()
     if row is None:
         return None
@@ -916,11 +941,11 @@ def _create_job(
     job_id = _new_resource_id("job")
     connection.execute(
         """
-        INSERT INTO jobs (id, created_at, updated_at, version, etag, type, status, progress, result_resource_id, error_json, result_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO jobs (owner_id, id, created_at, updated_at, version, etag, type, status, progress, result_resource_id, error_json, result_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
-            job_id,
+            require_principal(), job_id,
             now,
             now,
             1,
@@ -933,7 +958,7 @@ def _create_job(
             _json_dumps(result_payload),
         ),
     )
-    row = _fetchone(connection, "SELECT * FROM jobs WHERE id = ?", (job_id,))
+    row = _fetchone(connection, "SELECT * FROM jobs WHERE id = ? AND owner_id = ?", (job_id, require_principal()))
     return _job_from_row(row)
 
 
@@ -1040,11 +1065,15 @@ def _evaluate_fault_tree_node(node: dict[str, Any], probabilistic: bool) -> floa
 
 
 def _generate_heatmap_cells(grid: HeatmapGrid, magnitude: float, mode: str, threshold_value: float | None) -> tuple[list[dict[str, float]], list[dict[str, Any]]]:
+    if grid.x_min > grid.x_max or grid.y_min > grid.y_max:
+        raise HTTPException(status_code=400, detail="Invalid grid bounds.")
     x = grid.x_min
     cells: list[dict[str, float]] = []
     while x <= grid.x_max + 1e-9:
         y = grid.y_min
         while y <= grid.y_max + 1e-9:
+            if len(cells) >= MAX_HEATMAP_CELLS or x + grid.dx == x or y + grid.dy == y:
+                raise HTTPException(status_code=400, detail="Grid is too large or step is too small.")
             distance = math.sqrt(x**2 + y**2)
             base_value = magnitude / max(1.0 + distance / 25.0, 1.0)
             if mode == "exceedance_probability":
@@ -1071,7 +1100,7 @@ def _generate_heatmap_cells(grid: HeatmapGrid, magnitude: float, mode: str, thre
 
 def _source_metric_value(connection: sqlite3.Connection, source: HeatmapSource, metric: str) -> float:
     if source.type == "analysis":
-        row = _fetchone(connection, "SELECT outputs_json, summary_json FROM analyses WHERE id = ?", (source.id,))
+        row = _fetchone(connection, "SELECT outputs_json, summary_json FROM analyses WHERE id = ? AND owner_id = ?", (source.id, require_principal()))
         outputs = _json_loads(str(row["outputs_json"]), {})
         summary = _json_loads(str(row["summary_json"]), {})
         value = outputs.get(metric, summary.get(metric))
@@ -1079,7 +1108,7 @@ def _source_metric_value(connection: sqlite3.Connection, source: HeatmapSource, 
         if number is not None:
             return number
     else:
-        row = _fetchone(connection, "SELECT summary_json FROM simulations WHERE id = ?", (source.id,))
+        row = _fetchone(connection, "SELECT summary_json FROM simulations WHERE id = ? AND owner_id = ?", (source.id, require_principal()))
         summary = _json_loads(str(row["summary_json"]), {})
         if metric in summary:
             metric_summary = summary[metric]
@@ -1092,19 +1121,43 @@ def _source_metric_value(connection: sqlite3.Connection, source: HeatmapSource, 
     return 1.0
 
 
+def _atomic(handler: Callable[..., Any]) -> Callable[..., Any]:
+    """Serialize preconditions, ownership checks, writes and replay in one transaction."""
+    @wraps(handler)
+    def run(*args: Any, **kwargs: Any) -> Any:
+        require_principal()
+        connection = get_connection()
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            return handler(*args, **kwargs)
+
+    return run
+
+
+def _check_action_parent(moc_id: str) -> None:
+    if _get_moc_status(moc_id) not in {"submitted", "screening", "approved"}:
+        _http_conflict("Actions require a submitted, screened or approved change.")
+
+
+def _get_moc_status(moc_id: str) -> str:
+    row = _fetchone(get_connection(), "SELECT status FROM mocs WHERE id = ? AND owner_id = ?",
+                    (moc_id, require_principal()))
+    return str(row["status"])
+
+
 def create_core_analysis_router() -> APIRouter:
-    router = APIRouter()
+    router = APIRouter(route_class=SafeRoute)
 
     @router.get("/scenarios", response_model=ScenarioListResponse, tags=["Scenarios"])
     def list_scenarios(
-        page_size: int = Query(default=50, ge=1, le=500),
+        page_size: int = Query(default=10, ge=1, le=20),
         page_token: str | None = Query(default=None),
         status: ScenarioStatus | None = Query(default=None),
-        q: str | None = Query(default=None),
+        q: str | None = Query(default=None, max_length=200),
     ) -> ScenarioListResponse:
         connection = get_connection()
-        params: list[Any] = []
-        where_clauses: list[str] = []
+        params: list[Any] = [require_principal()]
+        where_clauses: list[str] = ["owner_id = ?"]
         if status:
             where_clauses.append("status = ?")
             params.append(status)
@@ -1112,7 +1165,7 @@ def create_core_analysis_router() -> APIRouter:
             where_clauses.append("(LOWER(name) LIKE ? OR LOWER(COALESCE(description, '')) LIKE ?)")
             search = f"%{q.lower()}%"
             params.extend([search, search])
-        where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+        where_sql = "WHERE " + " AND ".join(where_clauses)
         offset = _page_offset(page_token)
         rows = connection.execute(
             f"""
@@ -1128,10 +1181,11 @@ def create_core_analysis_router() -> APIRouter:
         return ScenarioListResponse(items=items, pagination=_pagination(next_offset, page_size))
 
     @router.post("/scenarios", response_model=Scenario, status_code=201, tags=["Scenarios"])
+    @_atomic
     def create_scenario(
         request: ScenarioCreateRequest,
         response: Response,
-        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", max_length=128),
     ) -> Scenario:
         connection = get_connection()
         replay = _replay_idempotent_response(connection, "create_scenario", idempotency_key)
@@ -1159,11 +1213,11 @@ def create_core_analysis_router() -> APIRouter:
         )
         connection.execute(
             """
-            INSERT INTO scenarios (id, created_at, updated_at, version, etag, name, description, status, tags_json, model_profile_json, scenario_mode, inputs_json, notes)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO scenarios (owner_id, id, created_at, updated_at, version, etag, name, description, status, tags_json, model_profile_json, scenario_mode, inputs_json, notes)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                scenario.id,
+                require_principal(), scenario.id,
                 scenario.created_at,
                 scenario.updated_at,
                 scenario.version,
@@ -1179,21 +1233,21 @@ def create_core_analysis_router() -> APIRouter:
             ),
         )
         _store_scenario_version(connection, scenario)
-        connection.commit()
         _record_idempotent_response(connection, "create_scenario", idempotency_key, scenario.id, 201, scenario.model_dump())
         return scenario
 
     @router.get("/scenarios/{scenario_id}", response_model=Scenario, tags=["Scenarios"])
     def get_scenario(scenario_id: str) -> Scenario:
-        row = _fetchone(get_connection(), "SELECT * FROM scenarios WHERE id = ?", (scenario_id,))
+        row = _fetchone(get_connection(), "SELECT * FROM scenarios WHERE id = ? AND owner_id = ?", (scenario_id, require_principal()))
         return _scenario_from_row(row)
 
     @router.patch("/scenarios/{scenario_id}", response_model=Scenario, tags=["Scenarios"])
+    @_atomic
     def update_scenario(
         scenario_id: str,
         request: ScenarioPatchRequest = Body(...),
         if_match: str | None = Header(default=None, alias="If-Match"),
-        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", max_length=128),
         response: Response = None,
     ) -> Scenario:
         connection = get_connection()
@@ -1203,11 +1257,11 @@ def create_core_analysis_router() -> APIRouter:
                 response.status_code = replay[0]
             return Scenario(**replay[1])
 
-        current = _scenario_from_row(_fetchone(connection, "SELECT * FROM scenarios WHERE id = ?", (scenario_id,)))
+        current = _scenario_from_row(_fetchone(connection, "SELECT * FROM scenarios WHERE id = ? AND owner_id = ?", (scenario_id, require_principal())))
         _check_if_match(current.etag or "", if_match)
         patch_data = request.model_dump(exclude_none=True)
         next_version = current.version + 1
-        updated = current.model_copy(update=patch_data)
+        updated = Scenario.model_validate({**current.model_dump(), **patch_data})
         updated.version = next_version
         updated.updated_at = _utcnow()
         updated.etag = _etag(next_version)
@@ -1234,33 +1288,33 @@ def create_core_analysis_router() -> APIRouter:
             ),
         )
         _store_scenario_version(connection, updated)
-        connection.commit()
         _record_idempotent_response(connection, f"update_scenario:{scenario_id}", idempotency_key, updated.id, 200, updated.model_dump())
         return updated
 
     @router.delete("/scenarios/{scenario_id}", status_code=204, tags=["Scenarios"])
+    @_atomic
     def archive_scenario(scenario_id: str) -> Response:
         connection = get_connection()
-        current = _scenario_from_row(_fetchone(connection, "SELECT * FROM scenarios WHERE id = ?", (scenario_id,)))
+        current = _scenario_from_row(_fetchone(connection, "SELECT * FROM scenarios WHERE id = ? AND owner_id = ?", (scenario_id, require_principal())))
         archived = current.model_copy(update={"status": "archived", "updated_at": _utcnow(), "version": current.version + 1, "etag": _etag(current.version + 1)})
         connection.execute(
             "UPDATE scenarios SET status = ?, updated_at = ?, version = ?, etag = ? WHERE id = ?",
             ("archived", archived.updated_at, archived.version, archived.etag, scenario_id),
         )
         _store_scenario_version(connection, archived)
-        connection.commit()
         return Response(status_code=204)
 
     @router.post("/scenarios/{scenario_id}/validate", response_model=ScenarioValidationResult, tags=["Scenarios"])
     def validate_scenario(scenario_id: str) -> ScenarioValidationResult:
-        scenario = _scenario_from_row(_fetchone(get_connection(), "SELECT * FROM scenarios WHERE id = ?", (scenario_id,)))
+        scenario = _scenario_from_row(_fetchone(get_connection(), "SELECT * FROM scenarios WHERE id = ? AND owner_id = ?", (scenario_id, require_principal())))
         return _validate_scenario_inputs(scenario.inputs, scenario.scenario_mode)
 
     @router.post("/scenarios/{scenario_id}/clone", response_model=Scenario, status_code=201, tags=["Scenarios"])
+    @_atomic
     def clone_scenario(
         scenario_id: str,
         request: ScenarioCloneRequest | None = None,
-        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", max_length=128),
         response: Response = None,
     ) -> Scenario:
         connection = get_connection()
@@ -1270,7 +1324,7 @@ def create_core_analysis_router() -> APIRouter:
                 response.status_code = replay[0]
             return Scenario(**replay[1])
 
-        base = _scenario_from_row(_fetchone(connection, "SELECT * FROM scenarios WHERE id = ?", (scenario_id,)))
+        base = _scenario_from_row(_fetchone(connection, "SELECT * FROM scenarios WHERE id = ? AND owner_id = ?", (scenario_id, require_principal())))
         payload = request or ScenarioCloneRequest()
         now = _utcnow()
         clone = Scenario(
@@ -1279,7 +1333,7 @@ def create_core_analysis_router() -> APIRouter:
             updated_at=now,
             version=1,
             etag=_etag(1),
-            name=payload.name or f"{base.name} (Clone)",
+            name=payload.name or f"{base.name[:192]} (Clone)",
             description=base.description,
             status="draft",
             tags=base.tags if payload.include_tags else [],
@@ -1290,11 +1344,11 @@ def create_core_analysis_router() -> APIRouter:
         )
         connection.execute(
             """
-            INSERT INTO scenarios (id, created_at, updated_at, version, etag, name, description, status, tags_json, model_profile_json, scenario_mode, inputs_json, notes)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO scenarios (owner_id, id, created_at, updated_at, version, etag, name, description, status, tags_json, model_profile_json, scenario_mode, inputs_json, notes)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                clone.id,
+                require_principal(), clone.id,
                 clone.created_at,
                 clone.updated_at,
                 clone.version,
@@ -1310,22 +1364,31 @@ def create_core_analysis_router() -> APIRouter:
             ),
         )
         _store_scenario_version(connection, clone)
-        connection.commit()
         _record_idempotent_response(connection, f"clone_scenario:{scenario_id}", idempotency_key, clone.id, 201, clone.model_dump())
         return clone
 
     @router.get("/scenarios/{scenario_id}/versions", response_model=ScenarioVersionListResponse, tags=["Scenarios"])
-    def list_scenario_versions(scenario_id: str) -> ScenarioVersionListResponse:
+    def list_scenario_versions(
+        scenario_id: str,
+        page_size: int = Query(default=25, ge=1, le=50),
+        page_token: str | None = Query(default=None),
+    ) -> ScenarioVersionListResponse:
+        get_scenario(scenario_id)
+        offset = _page_offset(page_token)
         rows = get_connection().execute(
             """
             SELECT snapshot_json
             FROM scenario_versions
             WHERE scenario_id = ?
-            ORDER BY version DESC
+            ORDER BY version DESC LIMIT ? OFFSET ?
             """,
-            (scenario_id,),
+            (scenario_id, page_size + 1, offset),
         ).fetchall()
-        return ScenarioVersionListResponse(items=[Scenario(**json.loads(str(row["snapshot_json"]))) for row in rows])
+        next_offset = offset + page_size if len(rows) > page_size else None
+        return ScenarioVersionListResponse(
+            items=[Scenario(**json.loads(str(row["snapshot_json"]))) for row in rows[:page_size]],
+            pagination=_pagination(next_offset, page_size),
+        )
 
     @router.get("/analyses", response_model=AnalysisListResponse, tags=["Analyses"])
     def list_analyses(
@@ -1334,10 +1397,10 @@ def create_core_analysis_router() -> APIRouter:
         scenario_id: str | None = Query(default=None),
     ) -> AnalysisListResponse:
         connection = get_connection()
-        params: list[Any] = []
-        where_sql = ""
+        params: list[Any] = [require_principal()]
+        where_sql = "WHERE owner_id = ?"
         if scenario_id:
-            where_sql = "WHERE scenario_id = ?"
+            where_sql += " AND scenario_id = ?"
             params.append(scenario_id)
         offset = _page_offset(page_token)
         rows = connection.execute(
@@ -1354,9 +1417,10 @@ def create_core_analysis_router() -> APIRouter:
         return AnalysisListResponse(items=items, pagination=_pagination(next_offset, page_size))
 
     @router.post("/analyses", response_model=AsyncSubmissionResponse, status_code=202, tags=["Analyses"])
+    @_atomic
     def create_analysis(
         request: AnalysisCreateRequest,
-        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", max_length=128),
         response: Response = None,
     ) -> AsyncSubmissionResponse:
         connection = get_connection()
@@ -1366,7 +1430,7 @@ def create_core_analysis_router() -> APIRouter:
                 response.status_code = replay[0]
             return AsyncSubmissionResponse(**replay[1])
 
-        scenario = _scenario_from_row(_fetchone(connection, "SELECT * FROM scenarios WHERE id = ?", (request.scenario_id,)))
+        scenario = _scenario_from_row(_fetchone(connection, "SELECT * FROM scenarios WHERE id = ? AND owner_id = ?", (request.scenario_id, require_principal())))
         normalized_inputs = {key: _deterministic_input_value(value) for key, value in scenario.inputs.items()}
         numeric_inputs = _flatten_numeric_inputs(scenario.inputs, _deterministic_input_value)
         outputs = _compute_analysis_outputs(scenario, request.analysis_type, numeric_inputs, normalized_inputs)
@@ -1386,11 +1450,11 @@ def create_core_analysis_router() -> APIRouter:
         )
         connection.execute(
             """
-            INSERT INTO analyses (id, created_at, updated_at, version, etag, scenario_id, analysis_type, status, outputs_json, summary_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO analyses (owner_id, id, created_at, updated_at, version, etag, scenario_id, analysis_type, status, outputs_json, summary_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                analysis.id,
+                require_principal(), analysis.id,
                 analysis.created_at,
                 analysis.updated_at,
                 analysis.version,
@@ -1403,14 +1467,13 @@ def create_core_analysis_router() -> APIRouter:
             ),
         )
         job = _create_job(connection, "analysis", analysis.id, analysis.model_dump())
-        connection.commit()
         submission = AsyncSubmissionResponse(job_id=job.id, resource_id=analysis.id, resource_type="analysis")
         _record_idempotent_response(connection, "create_analysis", idempotency_key, analysis.id, 202, submission.model_dump())
         return submission
 
     @router.get("/analyses/{analysis_id}", response_model=Analysis, tags=["Analyses"])
     def get_analysis(analysis_id: str) -> Analysis:
-        return _analysis_from_row(_fetchone(get_connection(), "SELECT * FROM analyses WHERE id = ?", (analysis_id,)))
+        return _analysis_from_row(_fetchone(get_connection(), "SELECT * FROM analyses WHERE id = ? AND owner_id = ?", (analysis_id, require_principal())))
 
     @router.get("/simulations", response_model=SimulationListResponse, tags=["Simulations"])
     def list_simulations(
@@ -1419,10 +1482,10 @@ def create_core_analysis_router() -> APIRouter:
         scenario_id: str | None = Query(default=None),
     ) -> SimulationListResponse:
         connection = get_connection()
-        params: list[Any] = []
-        where_sql = ""
+        params: list[Any] = [require_principal()]
+        where_sql = "WHERE owner_id = ?"
         if scenario_id:
-            where_sql = "WHERE scenario_id = ?"
+            where_sql += " AND scenario_id = ?"
             params.append(scenario_id)
         offset = _page_offset(page_token)
         rows = connection.execute(
@@ -1439,9 +1502,10 @@ def create_core_analysis_router() -> APIRouter:
         return SimulationListResponse(items=items, pagination=_pagination(next_offset, page_size))
 
     @router.post("/simulations", response_model=AsyncSubmissionResponse, status_code=202, tags=["Simulations"])
+    @_atomic
     def create_simulation(
         request: SimulationCreateRequest,
-        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", max_length=128),
         response: Response = None,
     ) -> AsyncSubmissionResponse:
         connection = get_connection()
@@ -1451,7 +1515,9 @@ def create_core_analysis_router() -> APIRouter:
                 response.status_code = replay[0]
             return AsyncSubmissionResponse(**replay[1])
 
-        scenario = _scenario_from_row(_fetchone(connection, "SELECT * FROM scenarios WHERE id = ?", (request.scenario_id,)))
+        scenario = _scenario_from_row(_fetchone(connection, "SELECT * FROM scenarios WHERE id = ? AND owner_id = ?", (request.scenario_id, require_principal())))
+        if len(_json_dumps(scenario.inputs)) * request.sampling.iterations > 16_000_000:
+            raise HTTPException(status_code=400, detail="Simulation input budget exceeded.")
         rng = random.Random(request.sampling.seed if request.sampling.seed is not None else 42)
         sample_models: list[SimulationSample] = []
         numeric_output_samples: list[dict[str, float]] = []
@@ -1483,11 +1549,11 @@ def create_core_analysis_router() -> APIRouter:
         )
         connection.execute(
             """
-            INSERT INTO simulations (id, created_at, updated_at, version, etag, scenario_id, status, sampling_json, outputs_of_interest_json, correlations_json, summary_json, retain_samples)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO simulations (owner_id, id, created_at, updated_at, version, etag, scenario_id, status, sampling_json, outputs_of_interest_json, correlations_json, summary_json, retain_samples)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                simulation.id,
+                require_principal(), simulation.id,
                 simulation.created_at,
                 simulation.updated_at,
                 simulation.version,
@@ -1518,14 +1584,13 @@ def create_core_analysis_router() -> APIRouter:
             (simulation.id, _json_dumps(sensitivity.model_dump())),
         )
         job = _create_job(connection, "simulation", simulation.id, simulation.model_dump())
-        connection.commit()
         submission = AsyncSubmissionResponse(job_id=job.id, resource_id=simulation.id, resource_type="simulation")
         _record_idempotent_response(connection, "create_simulation", idempotency_key, simulation.id, 202, submission.model_dump())
         return submission
 
     @router.get("/simulations/{simulation_id}", response_model=Simulation, tags=["Simulations"])
     def get_simulation(simulation_id: str) -> Simulation:
-        return _simulation_from_row(_fetchone(get_connection(), "SELECT * FROM simulations WHERE id = ?", (simulation_id,)))
+        return _simulation_from_row(_fetchone(get_connection(), "SELECT * FROM simulations WHERE id = ? AND owner_id = ?", (simulation_id, require_principal())))
 
     @router.get("/simulations/{simulation_id}/samples", response_model=SimulationSampleListResponse, tags=["Simulations"])
     def list_simulation_samples(
@@ -1533,6 +1598,7 @@ def create_core_analysis_router() -> APIRouter:
         page_size: int = Query(default=50, ge=1, le=500),
         page_token: str | None = Query(default=None),
     ) -> SimulationSampleListResponse:
+        get_simulation(simulation_id)
         connection = get_connection()
         offset = _page_offset(page_token)
         rows = connection.execute(
@@ -1558,34 +1624,32 @@ def create_core_analysis_router() -> APIRouter:
 
     @router.get("/simulations/{simulation_id}/sensitivity", response_model=SensitivityResult, tags=["Simulations"])
     def get_simulation_sensitivity(simulation_id: str) -> SensitivityResult:
+        get_simulation(simulation_id)
         row = _fetchone(get_connection(), "SELECT result_json FROM simulation_sensitivity WHERE simulation_id = ?", (simulation_id,))
         return SensitivityResult(**_json_loads(str(row["result_json"]), {}))
 
     @router.get("/heatmaps", response_model=HeatmapListResponse, tags=["Heatmaps"])
     def list_heatmaps(
-        page_size: int = Query(default=50, ge=1, le=500),
+        page_size: int = Query(default=10, ge=1, le=20),
         page_token: str | None = Query(default=None),
         source_type: HeatmapSourceType | None = Query(default=None),
     ) -> HeatmapListResponse:
         connection = get_connection()
-        rows = connection.execute(
-            """
-            SELECT * FROM heatmaps
-            ORDER BY updated_at DESC, id DESC
-            """
-        ).fetchall()
-        items = [_heatmap_from_row(row) for row in rows]
-        if source_type:
-            items = [item for item in items if item.source.type == source_type]
         offset = _page_offset(page_token)
-        page_items = items[offset : offset + page_size]
-        next_offset = offset + page_size if offset + page_size < len(items) else None
+        rows = connection.execute(
+            "SELECT * FROM heatmaps WHERE owner_id = ? AND (? IS NULL OR json_extract(source_json, '$.type') = ?) "
+            "ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?",
+            (require_principal(), source_type, source_type, page_size + 1, offset),
+        ).fetchall()
+        page_items = [_heatmap_from_row(row) for row in rows[:page_size]]
+        next_offset = offset + page_size if len(rows) > page_size else None
         return HeatmapListResponse(items=page_items, pagination=_pagination(next_offset, page_size))
 
     @router.post("/heatmaps", response_model=AsyncSubmissionResponse, status_code=202, tags=["Heatmaps"])
+    @_atomic
     def create_heatmap(
         request: HeatmapCreateRequest,
-        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", max_length=128),
         response: Response = None,
     ) -> AsyncSubmissionResponse:
         connection = get_connection()
@@ -1617,11 +1681,11 @@ def create_core_analysis_router() -> APIRouter:
         )
         connection.execute(
             """
-            INSERT INTO heatmaps (id, created_at, updated_at, version, etag, source_json, heatmap_type, status, metric, threshold_value, percentile, grid_json, cells_json, contours_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO heatmaps (owner_id, id, created_at, updated_at, version, etag, source_json, heatmap_type, status, metric, threshold_value, percentile, grid_json, cells_json, contours_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                heatmap.id,
+                require_principal(), heatmap.id,
                 heatmap.created_at,
                 heatmap.updated_at,
                 heatmap.version,
@@ -1638,33 +1702,34 @@ def create_core_analysis_router() -> APIRouter:
             ),
         )
         job = _create_job(connection, "heatmap", heatmap.id, heatmap.model_dump())
-        connection.commit()
         submission = AsyncSubmissionResponse(job_id=job.id, resource_id=heatmap.id, resource_type="heatmap")
         _record_idempotent_response(connection, "create_heatmap", idempotency_key, heatmap.id, 202, submission.model_dump())
         return submission
 
     @router.get("/heatmaps/{heatmap_id}", response_model=Heatmap, tags=["Heatmaps"])
     def get_heatmap(heatmap_id: str) -> Heatmap:
-        return _heatmap_from_row(_fetchone(get_connection(), "SELECT * FROM heatmaps WHERE id = ?", (heatmap_id,)))
+        return _heatmap_from_row(_fetchone(get_connection(), "SELECT * FROM heatmaps WHERE id = ? AND owner_id = ?", (heatmap_id, require_principal())))
 
     @router.get("/fault-trees", response_model=FaultTreeListResponse, tags=["FaultTrees"])
     def list_fault_trees(
-        page_size: int = Query(default=50, ge=1, le=500),
+        page_size: int = Query(default=10, ge=1, le=20),
         page_token: str | None = Query(default=None),
     ) -> FaultTreeListResponse:
-        rows = get_connection().execute(
-            "SELECT * FROM fault_trees ORDER BY updated_at DESC, id DESC"
-        ).fetchall()
-        items = [_fault_tree_from_row(row) for row in rows]
         offset = _page_offset(page_token)
-        page_items = items[offset : offset + page_size]
-        next_offset = offset + page_size if offset + page_size < len(items) else None
+        rows = get_connection().execute(
+            "SELECT * FROM fault_trees WHERE owner_id = ? "
+            "ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?",
+            (require_principal(), page_size + 1, offset),
+        ).fetchall()
+        page_items = [_fault_tree_from_row(row) for row in rows[:page_size]]
+        next_offset = offset + page_size if len(rows) > page_size else None
         return FaultTreeListResponse(items=page_items, pagination=_pagination(next_offset, page_size))
 
     @router.post("/fault-trees", response_model=FaultTree, status_code=201, tags=["FaultTrees"])
+    @_atomic
     def create_fault_tree(
         request: FaultTreeCreateRequest,
-        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", max_length=128),
         response: Response = None,
     ) -> FaultTree:
         connection = get_connection()
@@ -1686,11 +1751,11 @@ def create_core_analysis_router() -> APIRouter:
         )
         connection.execute(
             """
-            INSERT INTO fault_trees (id, created_at, updated_at, version, etag, name, description, root_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO fault_trees (owner_id, id, created_at, updated_at, version, etag, name, description, root_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                fault_tree.id,
+                require_principal(), fault_tree.id,
                 fault_tree.created_at,
                 fault_tree.updated_at,
                 fault_tree.version,
@@ -1700,20 +1765,20 @@ def create_core_analysis_router() -> APIRouter:
                 _json_dumps(fault_tree.root),
             ),
         )
-        connection.commit()
         _record_idempotent_response(connection, "create_fault_tree", idempotency_key, fault_tree.id, 201, fault_tree.model_dump())
         return fault_tree
 
     @router.get("/fault-trees/{fault_tree_id}", response_model=FaultTree, tags=["FaultTrees"])
     def get_fault_tree(fault_tree_id: str) -> FaultTree:
-        return _fault_tree_from_row(_fetchone(get_connection(), "SELECT * FROM fault_trees WHERE id = ?", (fault_tree_id,)))
+        return _fault_tree_from_row(_fetchone(get_connection(), "SELECT * FROM fault_trees WHERE id = ? AND owner_id = ?", (fault_tree_id, require_principal())))
 
     @router.patch("/fault-trees/{fault_tree_id}", response_model=FaultTree, tags=["FaultTrees"])
+    @_atomic
     def update_fault_tree(
         fault_tree_id: str,
         request: FaultTreePatchRequest,
         if_match: str | None = Header(default=None, alias="If-Match"),
-        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", max_length=128),
         response: Response = None,
     ) -> FaultTree:
         connection = get_connection()
@@ -1722,7 +1787,7 @@ def create_core_analysis_router() -> APIRouter:
             if response is not None:
                 response.status_code = replay[0]
             return FaultTree(**replay[1])
-        current = _fault_tree_from_row(_fetchone(connection, "SELECT * FROM fault_trees WHERE id = ?", (fault_tree_id,)))
+        current = _fault_tree_from_row(_fetchone(connection, "SELECT * FROM fault_trees WHERE id = ? AND owner_id = ?", (fault_tree_id, require_principal())))
         _check_if_match(current.etag or "", if_match)
         patch_data = request.model_dump(exclude_none=True)
         updated = current.model_copy(update=patch_data)
@@ -1745,15 +1810,15 @@ def create_core_analysis_router() -> APIRouter:
                 updated.id,
             ),
         )
-        connection.commit()
         _record_idempotent_response(connection, f"update_fault_tree:{fault_tree_id}", idempotency_key, updated.id, 200, updated.model_dump())
         return updated
 
     @router.post("/fault-trees/{fault_tree_id}/evaluate", response_model=AsyncSubmissionResponse, status_code=202, tags=["FaultTrees"])
+    @_atomic
     def evaluate_fault_tree(
         fault_tree_id: str,
         request: FaultTreeEvaluateRequest,
-        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", max_length=128),
         response: Response = None,
     ) -> AsyncSubmissionResponse:
         connection = get_connection()
@@ -1762,7 +1827,7 @@ def create_core_analysis_router() -> APIRouter:
             if response is not None:
                 response.status_code = replay[0]
             return AsyncSubmissionResponse(**replay[1])
-        fault_tree = _fault_tree_from_row(_fetchone(connection, "SELECT * FROM fault_trees WHERE id = ?", (fault_tree_id,)))
+        fault_tree = _fault_tree_from_row(_fetchone(connection, "SELECT * FROM fault_trees WHERE id = ? AND owner_id = ?", (fault_tree_id, require_principal())))
         result = _evaluate_fault_tree_node(fault_tree.root, probabilistic=request.mode == "probabilistic")
         evaluation_id = _new_resource_id("fte")
         payload = {
@@ -1779,7 +1844,6 @@ def create_core_analysis_router() -> APIRouter:
             (evaluation_id, fault_tree_id, _utcnow(), _json_dumps(payload)),
         )
         job = _create_job(connection, "fault_tree_evaluation", evaluation_id, payload)
-        connection.commit()
         submission = AsyncSubmissionResponse(job_id=job.id, resource_id=evaluation_id, resource_type="fault_tree_evaluation")
         _record_idempotent_response(connection, f"evaluate_fault_tree:{fault_tree_id}", idempotency_key, evaluation_id, 202, submission.model_dump())
         return submission
@@ -1791,25 +1855,25 @@ def create_core_analysis_router() -> APIRouter:
         status: MocStatus | None = Query(default=None),
     ) -> MocListResponse:
         connection = get_connection()
-        params: list[Any] = []
-        where_sql = ""
+        params: list[Any] = [require_principal()]
+        where_sql = "WHERE owner_id = ?"
         if status:
-            where_sql = "WHERE status = ?"
+            where_sql += " AND status = ?"
             params.append(status)
-        rows = connection.execute(
-            f"SELECT * FROM mocs {where_sql} ORDER BY updated_at DESC, id DESC",
-            tuple(params),
-        ).fetchall()
-        items = [_moc_from_row(row) for row in rows]
         offset = _page_offset(page_token)
-        page_items = items[offset : offset + page_size]
-        next_offset = offset + page_size if offset + page_size < len(items) else None
+        rows = connection.execute(
+            f"SELECT * FROM mocs {where_sql} ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?",
+            (*params, page_size + 1, offset),
+        ).fetchall()
+        page_items = [_moc_from_row(row) for row in rows[:page_size]]
+        next_offset = offset + page_size if len(rows) > page_size else None
         return MocListResponse(items=page_items, pagination=_pagination(next_offset, page_size))
 
     @router.post("/mocs", response_model=Moc, status_code=201, tags=["MOC"])
+    @_atomic
     def create_moc(
         request: MocCreateRequest,
-        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", max_length=128),
         response: Response = None,
     ) -> Moc:
         connection = get_connection()
@@ -1818,6 +1882,9 @@ def create_core_analysis_router() -> APIRouter:
             if response is not None:
                 response.status_code = replay[0]
             return Moc(**replay[1])
+        for scenario_id in (request.baseline_scenario_id, request.proposed_scenario_id):
+            if scenario_id is not None:
+                get_scenario(scenario_id)
         now = _utcnow()
         moc = Moc(
             id=_new_resource_id("moc"),
@@ -1836,11 +1903,11 @@ def create_core_analysis_router() -> APIRouter:
         )
         connection.execute(
             """
-            INSERT INTO mocs (id, created_at, updated_at, version, etag, title, description, change_type, baseline_scenario_id, proposed_scenario_id, status, risk_level, requires_full_moc, verification_notes)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO mocs (owner_id, id, created_at, updated_at, version, etag, title, description, change_type, baseline_scenario_id, proposed_scenario_id, status, risk_level, requires_full_moc, verification_notes)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                moc.id,
+                require_principal(), moc.id,
                 moc.created_at,
                 moc.updated_at,
                 moc.version,
@@ -1856,20 +1923,20 @@ def create_core_analysis_router() -> APIRouter:
                 None,
             ),
         )
-        connection.commit()
         _record_idempotent_response(connection, "create_moc", idempotency_key, moc.id, 201, moc.model_dump())
         return moc
 
     @router.get("/mocs/{moc_id}", response_model=Moc, tags=["MOC"])
     def get_moc(moc_id: str) -> Moc:
-        return _moc_from_row(_fetchone(get_connection(), "SELECT * FROM mocs WHERE id = ?", (moc_id,)))
+        return _moc_from_row(_fetchone(get_connection(), "SELECT * FROM mocs WHERE id = ? AND owner_id = ?", (moc_id, require_principal())))
 
     @router.patch("/mocs/{moc_id}", response_model=Moc, tags=["MOC"])
+    @_atomic
     def update_moc(
         moc_id: str,
         request: MocPatchRequest,
         if_match: str | None = Header(default=None, alias="If-Match"),
-        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", max_length=128),
         response: Response = None,
     ) -> Moc:
         connection = get_connection()
@@ -1878,7 +1945,11 @@ def create_core_analysis_router() -> APIRouter:
             if response is not None:
                 response.status_code = replay[0]
             return Moc(**replay[1])
-        current = _moc_from_row(_fetchone(connection, "SELECT * FROM mocs WHERE id = ?", (moc_id,)))
+        current = _moc_from_row(_fetchone(connection, "SELECT * FROM mocs WHERE id = ? AND owner_id = ?", (moc_id, require_principal())))
+        if current.status != "draft":
+            _http_conflict("Only draft changes can be edited.")
+        if request.proposed_scenario_id is not None:
+            get_scenario(request.proposed_scenario_id)
         _check_if_match(current.etag or "", if_match)
         updated = current.model_copy(update=request.model_dump(exclude_none=True))
         updated.version += 1
@@ -1892,14 +1963,14 @@ def create_core_analysis_router() -> APIRouter:
             """,
             (updated.updated_at, updated.version, updated.etag, updated.title, updated.description, updated.proposed_scenario_id, updated.id),
         )
-        connection.commit()
         _record_idempotent_response(connection, f"update_moc:{moc_id}", idempotency_key, updated.id, 200, updated.model_dump())
         return updated
 
     @router.post("/mocs/{moc_id}/submit", response_model=Moc, tags=["MOC"])
+    @_atomic
     def submit_moc(
         moc_id: str,
-        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", max_length=128),
         response: Response = None,
     ) -> Moc:
         connection = get_connection()
@@ -1908,21 +1979,23 @@ def create_core_analysis_router() -> APIRouter:
             if response is not None:
                 response.status_code = replay[0]
             return Moc(**replay[1])
-        current = _moc_from_row(_fetchone(connection, "SELECT * FROM mocs WHERE id = ?", (moc_id,)))
+        current = _moc_from_row(_fetchone(connection, "SELECT * FROM mocs WHERE id = ? AND owner_id = ?", (moc_id, require_principal())))
+        if current.status != "draft":
+            _http_conflict("Only draft changes can be submitted.")
         updated = current.model_copy(update={"status": "submitted", "version": current.version + 1, "updated_at": _utcnow(), "etag": _etag(current.version + 1)})
         connection.execute(
             "UPDATE mocs SET status = ?, updated_at = ?, version = ?, etag = ? WHERE id = ?",
             (updated.status, updated.updated_at, updated.version, updated.etag, updated.id),
         )
-        connection.commit()
         _record_idempotent_response(connection, f"submit_moc:{moc_id}", idempotency_key, updated.id, 200, updated.model_dump())
         return updated
 
     @router.post("/mocs/{moc_id}/screen", response_model=MocScreenResult, tags=["MOC"])
+    @_atomic
     def screen_moc(
         moc_id: str,
         request: MocScreenRequest | None = None,
-        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", max_length=128),
         response: Response = None,
     ) -> MocScreenResult:
         connection = get_connection()
@@ -1931,7 +2004,9 @@ def create_core_analysis_router() -> APIRouter:
             if response is not None:
                 response.status_code = replay[0]
             return MocScreenResult(**replay[1])
-        moc = _moc_from_row(_fetchone(connection, "SELECT * FROM mocs WHERE id = ?", (moc_id,)))
+        moc = _moc_from_row(_fetchone(connection, "SELECT * FROM mocs WHERE id = ? AND owner_id = ?", (moc_id, require_principal())))
+        if moc.status != "submitted":
+            _http_conflict("Submit the change before screening.")
         payload = request or MocScreenRequest()
         impacts = payload.impacts
         impact_count = len(impacts)
@@ -1951,15 +2026,15 @@ def create_core_analysis_router() -> APIRouter:
             """,
             ("screening", risk_level, 1 if requires_full_moc else 0, _utcnow(), moc.version + 1, _etag(moc.version + 1), moc_id),
         )
-        connection.commit()
         _record_idempotent_response(connection, f"screen_moc:{moc_id}", idempotency_key, moc_id, 200, result.model_dump())
         return result
 
     @router.post("/mocs/{moc_id}/delta-analysis", response_model=AsyncSubmissionResponse, status_code=202, tags=["MOC"])
+    @_atomic
     def create_moc_delta_analysis(
         moc_id: str,
         request: MocDeltaAnalysisRequest,
-        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", max_length=128),
         response: Response = None,
     ) -> AsyncSubmissionResponse:
         connection = get_connection()
@@ -1968,8 +2043,12 @@ def create_core_analysis_router() -> APIRouter:
             if response is not None:
                 response.status_code = replay[0]
             return AsyncSubmissionResponse(**replay[1])
-        baseline = _scenario_from_row(_fetchone(connection, "SELECT * FROM scenarios WHERE id = ?", (request.baseline_scenario_id,)))
-        proposed = _scenario_from_row(_fetchone(connection, "SELECT * FROM scenarios WHERE id = ?", (request.proposed_scenario_id,)))
+        moc = get_moc(moc_id)
+        if ((moc.baseline_scenario_id and moc.baseline_scenario_id != request.baseline_scenario_id)
+                or (moc.proposed_scenario_id and moc.proposed_scenario_id != request.proposed_scenario_id)):
+            _http_conflict("The scenarios do not match this change.")
+        baseline = _scenario_from_row(_fetchone(connection, "SELECT * FROM scenarios WHERE id = ? AND owner_id = ?", (request.baseline_scenario_id, require_principal())))
+        proposed = _scenario_from_row(_fetchone(connection, "SELECT * FROM scenarios WHERE id = ? AND owner_id = ?", (request.proposed_scenario_id, require_principal())))
         baseline_outputs = _compute_analysis_outputs(
             baseline,
             request.analysis_type,
@@ -1998,16 +2077,16 @@ def create_core_analysis_router() -> APIRouter:
             "delta": delta,
         }
         job = _create_job(connection, "moc_delta_analysis", result_id, payload)
-        connection.commit()
         submission = AsyncSubmissionResponse(job_id=job.id, resource_id=result_id, resource_type="moc_delta_analysis")
         _record_idempotent_response(connection, f"moc_delta_analysis:{moc_id}", idempotency_key, result_id, 202, submission.model_dump())
         return submission
 
     @router.post("/mocs/{moc_id}/approvals", response_model=MocApproval, status_code=201, tags=["MOC"])
+    @_atomic
     def create_moc_approval(
         moc_id: str,
         request: MocApprovalRequest,
-        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", max_length=128),
         response: Response = None,
     ) -> MocApproval:
         connection = get_connection()
@@ -2016,7 +2095,9 @@ def create_core_analysis_router() -> APIRouter:
             if response is not None:
                 response.status_code = replay[0]
             return MocApproval(**replay[1])
-        _fetchone(connection, "SELECT * FROM mocs WHERE id = ?", (moc_id,))
+        moc = get_moc(moc_id)
+        if moc.status != "screening":
+            _http_conflict("Screen the change before making a decision.")
         now = _utcnow()
         approval = MocApproval(
             id=_new_resource_id("map"),
@@ -2046,25 +2127,35 @@ def create_core_analysis_router() -> APIRouter:
         )
         connection.execute(
             "UPDATE mocs SET status = ?, updated_at = ?, version = version + 1, etag = ? WHERE id = ?",
-            ("approved" if request.decision == "approve" else "rejected", _utcnow(), _etag(2), moc_id),
+            ("approved" if request.decision == "approve" else "rejected", _utcnow(), _etag(moc.version + 1), moc_id),
         )
-        connection.commit()
         _record_idempotent_response(connection, f"moc_approval:{moc_id}", idempotency_key, approval.id, 201, approval.model_dump())
         return approval
 
     @router.get("/mocs/{moc_id}/actions", response_model=MocActionListResponse, tags=["MOC"])
-    def list_moc_actions(moc_id: str) -> MocActionListResponse:
+    def list_moc_actions(
+        moc_id: str,
+        page_size: int = Query(default=25, ge=1, le=50),
+        page_token: str | None = Query(default=None),
+    ) -> MocActionListResponse:
+        _get_moc_status(moc_id)
+        offset = _page_offset(page_token)
         rows = get_connection().execute(
-            "SELECT * FROM moc_actions WHERE moc_id = ? ORDER BY created_at ASC, id ASC",
-            (moc_id,),
+            "SELECT * FROM moc_actions WHERE moc_id = ? ORDER BY created_at ASC, id ASC LIMIT ? OFFSET ?",
+            (moc_id, page_size + 1, offset),
         ).fetchall()
-        return MocActionListResponse(items=[_moc_action_from_row(row) for row in rows])
+        next_offset = offset + page_size if len(rows) > page_size else None
+        return MocActionListResponse(
+            items=[_moc_action_from_row(row) for row in rows[:page_size]],
+            pagination=_pagination(next_offset, page_size),
+        )
 
     @router.post("/mocs/{moc_id}/actions", response_model=MocAction, status_code=201, tags=["MOC"])
+    @_atomic
     def create_moc_action(
         moc_id: str,
         request: MocActionCreateRequest,
-        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", max_length=128),
         response: Response = None,
     ) -> MocAction:
         connection = get_connection()
@@ -2073,7 +2164,7 @@ def create_core_analysis_router() -> APIRouter:
             if response is not None:
                 response.status_code = replay[0]
             return MocAction(**replay[1])
-        _fetchone(connection, "SELECT * FROM mocs WHERE id = ?", (moc_id,))
+        _check_action_parent(moc_id)
         now = _utcnow()
         action = MocAction(
             id=_new_resource_id("act"),
@@ -2107,25 +2198,26 @@ def create_core_analysis_router() -> APIRouter:
                 action.status,
             ),
         )
-        connection.commit()
         _record_idempotent_response(connection, f"create_moc_action:{moc_id}", idempotency_key, action.id, 201, action.model_dump())
         return action
 
     @router.patch("/mocs/{moc_id}/actions/{action_id}", response_model=MocAction, tags=["MOC"])
+    @_atomic
     def update_moc_action(
         moc_id: str,
         action_id: str,
         request: MocActionPatchRequest,
         if_match: str | None = Header(default=None, alias="If-Match"),
-        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", max_length=128),
         response: Response = None,
     ) -> MocAction:
         connection = get_connection()
-        replay = _replay_idempotent_response(connection, f"update_moc_action:{action_id}", idempotency_key)
+        replay = _replay_idempotent_response(connection, f"update_moc_action:{moc_id}:{action_id}", idempotency_key)
         if replay is not None:
             if response is not None:
                 response.status_code = replay[0]
             return MocAction(**replay[1])
+        _check_action_parent(moc_id)
         current = _moc_action_from_row(_fetchone(connection, "SELECT * FROM moc_actions WHERE id = ? AND moc_id = ?", (action_id, moc_id)))
         _check_if_match(current.etag or "", if_match)
         updated = current.model_copy(update=request.model_dump(exclude_none=True))
@@ -2151,15 +2243,15 @@ def create_core_analysis_router() -> APIRouter:
                 moc_id,
             ),
         )
-        connection.commit()
-        _record_idempotent_response(connection, f"update_moc_action:{action_id}", idempotency_key, updated.id, 200, updated.model_dump())
+        _record_idempotent_response(connection, f"update_moc_action:{moc_id}:{action_id}", idempotency_key, updated.id, 200, updated.model_dump())
         return updated
 
     @router.post("/mocs/{moc_id}/close", response_model=Moc, tags=["MOC"])
+    @_atomic
     def close_moc(
         moc_id: str,
         request: MocCloseRequest | None = None,
-        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", max_length=128),
         response: Response = None,
     ) -> Moc:
         connection = get_connection()
@@ -2168,7 +2260,12 @@ def create_core_analysis_router() -> APIRouter:
             if response is not None:
                 response.status_code = replay[0]
             return Moc(**replay[1])
-        current = _moc_from_row(_fetchone(connection, "SELECT * FROM mocs WHERE id = ?", (moc_id,)))
+        current = _moc_from_row(_fetchone(connection, "SELECT * FROM mocs WHERE id = ? AND owner_id = ?", (moc_id, require_principal())))
+        if current.status != "approved" or connection.execute(
+            "SELECT 1 FROM moc_actions WHERE moc_id = ? AND status NOT IN ('complete', 'cancelled') LIMIT 1",
+            (moc_id,),
+        ).fetchone():
+            _http_conflict("Approval and resolution of open actions are required before closing.")
         updated = current.model_copy(update={"status": "closed", "version": current.version + 1, "updated_at": _utcnow(), "etag": _etag(current.version + 1)})
         connection.execute(
             """
@@ -2178,18 +2275,18 @@ def create_core_analysis_router() -> APIRouter:
             """,
             (updated.status, updated.updated_at, updated.version, updated.etag, request.verification_notes if request else None, moc_id),
         )
-        connection.commit()
         _record_idempotent_response(connection, f"close_moc:{moc_id}", idempotency_key, updated.id, 200, updated.model_dump())
         return updated
 
     @router.get("/jobs/{job_id}", response_model=Job, tags=["Jobs"])
     def get_job(job_id: str) -> Job:
-        return _job_from_row(_fetchone(get_connection(), "SELECT * FROM jobs WHERE id = ?", (job_id,)))
+        return _job_from_row(_fetchone(get_connection(), "SELECT * FROM jobs WHERE id = ? AND owner_id = ?", (job_id, require_principal())))
 
     @router.post("/reports", response_model=AsyncSubmissionResponse, status_code=202, tags=["Reports"])
+    @_atomic
     def create_report(
         request: ReportCreateRequest,
-        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", max_length=128),
         response: Response = None,
     ) -> AsyncSubmissionResponse:
         connection = get_connection()
@@ -2198,6 +2295,18 @@ def create_core_analysis_router() -> APIRouter:
             if response is not None:
                 response.status_code = replay[0]
             return AsyncSubmissionResponse(**replay[1])
+        sources = {
+            "scenario_summary": ("scenario", get_scenario),
+            "deterministic_analysis": ("analysis", get_analysis),
+            "monte_carlo_summary": ("simulation", get_simulation),
+            "heatmap_pack": ("heatmap", get_heatmap),
+            "fault_tree_summary": ("fault_tree", get_fault_tree),
+            "moc_delta": ("moc", get_moc),
+        }
+        source_type, lookup = sources[request.report_type]
+        if source_type != request.source_type:
+            raise HTTPException(status_code=400, detail="Invalid report source type.")
+        lookup(request.source_id)
         now = _utcnow()
         report = Report(
             id=_new_resource_id("rpt"),
@@ -2209,15 +2318,15 @@ def create_core_analysis_router() -> APIRouter:
             source_type=request.source_type,
             source_id=request.source_id,
             status="completed",
-            download_url=f"https://api.deepsafety.tech/v1/reports/{request.source_id}-{request.report_type}.{request.format}",
+            download_url=f"/reports/{request.source_id}-{request.report_type}.{request.format}",
         )
         connection.execute(
             """
-            INSERT INTO reports (id, created_at, updated_at, version, etag, report_type, source_type, source_id, status, download_url)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO reports (owner_id, id, created_at, updated_at, version, etag, report_type, source_type, source_id, status, download_url)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                report.id,
+                require_principal(), report.id,
                 report.created_at,
                 report.updated_at,
                 report.version,
@@ -2230,13 +2339,12 @@ def create_core_analysis_router() -> APIRouter:
             ),
         )
         job = _create_job(connection, "report", report.id, report.model_dump())
-        connection.commit()
         submission = AsyncSubmissionResponse(job_id=job.id, resource_id=report.id, resource_type="report")
         _record_idempotent_response(connection, "create_report", idempotency_key, report.id, 202, submission.model_dump())
         return submission
 
     @router.get("/reports/{report_id}", response_model=Report, tags=["Reports"])
     def get_report(report_id: str) -> Report:
-        return _report_from_row(_fetchone(get_connection(), "SELECT * FROM reports WHERE id = ?", (report_id,)))
+        return _report_from_row(_fetchone(get_connection(), "SELECT * FROM reports WHERE id = ? AND owner_id = ?", (report_id, require_principal())))
 
     return router

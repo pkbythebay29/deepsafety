@@ -882,11 +882,13 @@
 
   function curveValues(inputs, listKey, minKey, maxKey) {
     if (Array.isArray(inputs[listKey]) && inputs[listKey].length > 0) {
+      if (inputs[listKey].length > 10000) throw error("Too many curve points.");
       return inputs[listKey].map((item) => positive(item, listKey));
     }
     const min = positive(inputs[minKey], minKey);
     const max = positive(inputs[maxKey], maxKey);
-    const points = Math.max(2, Number(inputs.points ?? 9));
+    const points = Number(inputs.points ?? 9);
+    if (!Number.isInteger(points) || points < 2 || points > 10000) throw error("Invalid curve size.");
     const step = (max - min) / (points - 1);
     return Array.from({ length: points }, (_, index) => min + step * index);
   }
@@ -1231,6 +1233,9 @@
     if (name === "heatmap") {
       const xDistances = inputs.x_distances_m ?? [50, 100, 200, 400, 800];
       const yOffsets = inputs.y_offsets_m ?? [-200, -100, -50, 0, 50, 100, 200];
+      if (!Array.isArray(xDistances) || !Array.isArray(yOffsets) || xDistances.length * yOffsets.length > 10000) {
+        throw error("Invalid heatmap grid.");
+      }
       const points = [];
       xDistances.forEach((distance) => {
         yOffsets.forEach((offset) => {
@@ -1258,6 +1263,7 @@
           label: inputs.source.label || "Source",
         }),
       ];
+      if (inputs.zones?.length > 100) throw error("Too many zones.");
       (inputs.zones ?? []).forEach((zone) => {
         features.push(
           circlePolygon(inputs.source.latitude, inputs.source.longitude, Number(zone.radius_m), {
@@ -1273,7 +1279,8 @@
       return { layer_type: "risk_contours", geojson: { type: "FeatureCollection", features } };
     }
     if (name === "time_evolution") {
-      const steps = Math.max(1, Number(inputs.steps ?? 5));
+      const steps = Number(inputs.steps ?? 5);
+      if (!Number.isInteger(steps) || steps < 1 || steps > 500) throw error("Invalid step count.");
       const maxRadius = Number(inputs.max_radius_m ?? 500);
       const frameInterval = Number(inputs.frame_interval_s ?? 60);
       return {
@@ -1353,12 +1360,15 @@
   }
 
   function createPipelineRouteRecord(payload) {
-    const points = (payload.points ?? []).map((point, index) => ({
+    if (!Array.isArray(payload.points) || payload.points.length > 1000) throw error("Invalid route size.");
+    const points = payload.points.map((point, index) => ({
       latitude: Number(point.latitude),
       longitude: Number(point.longitude),
       label: point.label || null,
       sequence: index + 1,
     }));
+    if (points.some(p => !Number.isFinite(p.latitude) || !Number.isFinite(p.longitude) ||
+        Math.abs(p.latitude) > 90 || Math.abs(p.longitude) > 180)) throw error("Invalid coordinates.");
     if (points.length < 2) {
       throw error("Pipeline route requires at least two GPS coordinates.");
     }

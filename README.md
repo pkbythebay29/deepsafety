@@ -15,13 +15,32 @@ Deep Safety keeps the physics explicit and reusable so decision systems can rely
 
 ## Quick Start
 
-```text
-user@deepsafety.tech:~$ pip install deepsafety
-Collecting deepsafety ...
-Successfully installed deepsafety
-user@deepsafety.tech:~$ deepsafety-api --host 0.0.0.0 --port 8000
-Deep Safety API ready at http://0.0.0.0:8000  _
+For this checkout on Linux with Python 3.11, start in an isolated environment.
+
+```bash
+python -m pip install --only-binary=:all: --require-hashes -r requirements.lock
+python -m pip install --no-deps --no-build-isolation .
+deepsafety-keygen analyst
 ```
+
+Generate each credential in a private, unrecorded terminal. Store the random token in a secret manager.
+Set the server's `DEEPSAFETY_API_KEYS` to the printed JSON object of stable account names and SHA-256 digests.
+Merge entries for additional users. Each name owns its records. Rotate its digest to change the token,
+remove it to revoke access, and restart all processes. Never recycle account names. These are machine
+tokens. Do not derive them from passwords. Use separate credentials for integrations.
+
+Start `deepsafety-api` on loopback. Supply the original token to the client through
+`DEEPSAFETY_API_TOKEN` and send it as a bearer token in the Authorization header.
+Without configured keys only discovery, API documentation, the schema and health are public.
+Use TLS for all remote traffic. Restrict direct access to the listener. Set
+`DEEPSAFETY_ALLOWED_HOSTS` to additional comma-separated host names and
+`DEEPSAFETY_CORS_ORIGINS` to exact trusted browser origins when needed. CORS is off by default.
+Keep tokens out of URLs, logs, screenshots and notebook output.
+
+The browser starts in `browser://local`. To connect, enter the trusted API URL and token, then select
+**Save mode**. Reloading clears the connection. Public map tiles can reveal the viewport to the tile service.
+Sign photos stay on the device. Only use text you intend to send. See
+[deployment and migration notes](developer/changes/security.md) before upgrading an existing installation.
 
 ```bash
 # Optional notebook stack
@@ -73,9 +92,10 @@ Constants can be overridden request-by-request for sensitivity studies and contr
 ```
 
 ```python
+import os
 from deepsafety import DeepSafetyClient
 
-client = DeepSafetyClient("http://127.0.0.1:8000")
+client = DeepSafetyClient("http://127.0.0.1:8000", token=os.environ["DEEPSAFETY_API_TOKEN"])
 result = client.calculate(
     "fire.point_source_heat_flux",
     {
@@ -205,11 +225,11 @@ The public documentation surface is published at [deepsafety.tech](https://deeps
 
 ```bash
 # Local API
-python -m uvicorn deepsafety.api:app --host 127.0.0.1 --port 8000
+deepsafety-api
 
 # Docker
 docker build -t deepsafety .
-docker run --rm -p 8000:8000 deepsafety
+docker run --rm -e DEEPSAFETY_API_KEYS -p 127.0.0.1:8000:8000 -v study-data:/home/deepsafety deepsafety
 
 # Compose
 docker compose up --build
@@ -245,6 +265,8 @@ git push origin v1.0.2
 ## MCP
 
 `deepsafety-mcp` exposes Deep Safety operations for tool-driven and agent-driven workflows against the same API model chain.
+Configure the trusted endpoint in `DEEPSAFETY_API_BASE` and a dedicated token in `DEEPSAFETY_API_TOKEN`.
+The stdio server offers named tools only. The former generic `call_api_path` tool has been removed.
 
 ## License
 

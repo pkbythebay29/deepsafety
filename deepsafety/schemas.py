@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from typing import Any
+import base64
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class FieldMetadata(BaseModel):
@@ -64,9 +65,9 @@ class CalculationResponse(BaseModel):
 
 
 class GeoPoint(BaseModel):
-    latitude: float
-    longitude: float
-    label: str | None = None
+    latitude: float = Field(ge=-90, le=90, allow_inf_nan=False)
+    longitude: float = Field(ge=-180, le=180, allow_inf_nan=False)
+    label: str | None = Field(default=None, max_length=200)
 
 
 class ReceptorPoint(GeoPoint):
@@ -78,9 +79,9 @@ class PipelineRoutePoint(GeoPoint):
 
 
 class PipelineRouteCreateRequest(BaseModel):
-    name: str
-    description: str | None = None
-    points: list[GeoPoint] = Field(default_factory=list)
+    name: str = Field(min_length=1, max_length=200)
+    description: str | None = Field(default=None, max_length=2000)
+    points: list[GeoPoint] = Field(min_length=2, max_length=1000)
 
 
 class PipelineRoute(BaseModel):
@@ -93,13 +94,14 @@ class PipelineRoute(BaseModel):
 
 
 class PipelineRouteListResponse(BaseModel):
+    next_offset: int | None = None
     items: list[PipelineRoute] = Field(default_factory=list)
 
 
 class GISScenarioRequest(BaseModel):
     scenario_type: str
     source: GeoPoint
-    receptors: list[ReceptorPoint] = Field(default_factory=list)
+    receptors: list[ReceptorPoint] = Field(default_factory=list, max_length=500)
     model_id: str | None = None
     inputs: dict[str, Any] = Field(default_factory=dict)
     constants: dict[str, Any] = Field(default_factory=dict)
@@ -108,7 +110,7 @@ class GISScenarioRequest(BaseModel):
 class PipelineGISScenarioRequest(BaseModel):
     scenario_type: str
     source: GeoPoint
-    receptors: list[ReceptorPoint] = Field(default_factory=list)
+    receptors: list[ReceptorPoint] = Field(default_factory=list, max_length=500)
     model_id: str | None = None
     inputs: dict[str, Any] = Field(default_factory=dict)
     constants: dict[str, Any] = Field(default_factory=dict)
@@ -145,7 +147,7 @@ class ImpactZoneRequest(BaseModel):
     scenario_type: str
     source: GeoPoint
     asset: dict[str, Any] = Field(default_factory=dict)
-    criteria: list[ImpactCriterion] = Field(default_factory=list)
+    criteria: list[ImpactCriterion] = Field(default_factory=list, max_length=100)
     constants: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -153,7 +155,7 @@ class PipelineImpactZoneRequest(BaseModel):
     scenario_type: str
     source: GeoPoint
     asset: dict[str, Any] = Field(default_factory=dict)
-    criteria: list[ImpactCriterion] = Field(default_factory=list)
+    criteria: list[ImpactCriterion] = Field(default_factory=list, max_length=100)
     constants: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -241,14 +243,28 @@ class ServiceMetadata(BaseModel):
 
 
 class SignAnalysisRequest(BaseModel):
-    image_base64: str | None = None
-    image_media_type: str | None = None
+    image_base64: str | None = Field(default=None, max_length=1_400_000)
+    image_media_type: Literal["image/png", "image/jpeg", "image/webp"] | None = None
     observed_text: str | None = None
     locale: str | None = None
     site_context: str | None = None
     topography: str | None = None
     stability_class: str | None = None
     wind_speed_m_s: float | None = None
+
+    @model_validator(mode="after")
+    def check_optional_photo(self) -> "SignAnalysisRequest":
+        if self.image_base64 is None and self.image_media_type is None:
+            return self
+        if not self.image_base64 or not self.image_media_type:
+            raise ValueError("Supply both image fields or neither.")
+        image = base64.b64decode(self.image_base64, validate=True)
+        signature = {"image/png": b"\x89PNG\r\n\x1a\n", "image/jpeg": b"\xff\xd8\xff", "image/webp": b"RIFF"}
+        if len(image) > 1_048_576 or not image.startswith(signature[self.image_media_type]):
+            raise ValueError("Invalid image data.")
+        if self.image_media_type == "image/webp" and image[8:12] != b"WEBP":
+            raise ValueError("Invalid WebP data.")
+        return self
 
 
 class SignAnalysisResponse(BaseModel):

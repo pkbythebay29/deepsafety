@@ -5,6 +5,12 @@ from typing import Any
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Query
+from fastapi.exceptions import RequestValidationError
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+from deepsafety.security import (
+    AuthenticationMiddleware, BodyLimitMiddleware, PUBLIC_PATHS, SafeRoute, SecurityHeadersMiddleware,
+    load_settings, validation_error_handler,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 
@@ -648,7 +654,8 @@ def _execute_model(model_id: str, request: CalculationRequest) -> CalculationRes
             ),
         ) from exc
     except ModelInputError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        detail = "Input must be greater than zero." if str(exc).endswith("must be greater than zero.") else "Invalid model input."
+        raise HTTPException(status_code=400, detail=detail) from exc
 
     return CalculationResponse(
         model=_to_model_summary(model),
@@ -975,9 +982,9 @@ def _evaluate_gis_scenario_core(
         try:
             outputs, _ = run_model(resolved_model_id, model_inputs, constants)
         except NotImplementedError as exc:
-            raise HTTPException(status_code=501, detail=str(exc)) from exc
+            raise HTTPException(status_code=501, detail="Invalid request parameters.") from exc
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
         receptor_result = GISReceptorResult(
             id=receptor.id,
@@ -1082,9 +1089,9 @@ def _impact_zones_core(
             )
             outputs, _ = run_model(model_id, model_inputs, constants)
         except NotImplementedError as exc:
-            raise HTTPException(status_code=501, detail=str(exc)) from exc
+            raise HTTPException(status_code=501, detail="Invalid request parameters.") from exc
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
         zone = ImpactZone(
             label=criterion.label,
@@ -1138,14 +1145,21 @@ def create_app() -> FastAPI:
             "consistent request and response structure."
         ),
     )
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=False,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    settings = load_settings()
+    app.router.route_class = SafeRoute
+    app.add_exception_handler(RequestValidationError, validation_error_handler)
     app.add_middleware(GZipMiddleware, minimum_size=1024)
+    app.add_middleware(BodyLimitMiddleware, max_body_bytes=settings.max_body_bytes)
+    app.add_middleware(AuthenticationMiddleware, settings=settings)
+    if settings.cors_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=list(settings.cors_origins),
+            allow_methods=["GET", "POST", "PATCH", "DELETE"],
+            allow_headers=["Authorization", "Content-Type", "If-Match", "Idempotency-Key"],
+        )
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(settings.allowed_hosts), www_redirect=False)
+    app.add_middleware(SecurityHeadersMiddleware)
     app.include_router(create_core_analysis_router())
 
     @app.get("/")
@@ -1235,7 +1249,7 @@ def create_app() -> FastAPI:
         try:
             scenario = build_scenario_definition(request.model_dump(exclude_none=True))
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
         return ScenarioDefinitionResponse(scenario=scenario)
 
     @app.get("/scenario-library/templates", response_model=list[TemplateSummary])
@@ -1255,77 +1269,77 @@ def create_app() -> FastAPI:
         try:
             return get_material(material_id)
         except ModelInputError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail="Invalid request parameters.") from exc
 
     @app.get("/materials/{material_id}/toxicity")
     def material_toxicity_endpoint(material_id: str) -> dict[str, object]:
         try:
             return get_material_toxicity(material_id)
         except ModelInputError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail="Invalid request parameters.") from exc
 
     @app.get("/materials/{material_id}/flammability")
     def material_flammability_endpoint(material_id: str) -> dict[str, object]:
         try:
             return get_material_flammability(material_id)
         except ModelInputError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail="Invalid request parameters.") from exc
 
     @app.get("/materials/{material_id}/reactivity")
     def material_reactivity_endpoint(material_id: str) -> dict[str, object]:
         try:
             return get_material_reactivity(material_id)
         except ModelInputError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail="Invalid request parameters.") from exc
 
     @app.post("/health/convert-concentration")
     def convert_concentration_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return convert_concentration(payload)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/health/probit/evaluate")
     def evaluate_probit_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return evaluate_probit(payload)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/health/exposure/twa")
     def calculate_twa_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return calculate_twa_exposure(payload)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/health/exposure/compliance")
     def evaluate_exposure_compliance_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return evaluate_exposure_compliance(payload)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/industrial-hygiene/ventilation/dilution")
     def dilution_ventilation_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return calculate_dilution_ventilation(payload)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/industrial-hygiene/ventilation/local-exhaust")
     def local_exhaust_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return calculate_local_exhaust(payload)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/industrial-hygiene/liquid-pool/evaporation")
     def pool_evaporation_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return estimate_pool_evaporation(payload)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.get("/service-catalog")
     def get_service_catalog() -> dict[str, list[ServiceMetadata]]:
@@ -1509,7 +1523,7 @@ def create_app() -> FastAPI:
                 },
             )
         except (KeyError, ModelInputError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
         return {"releaseRate": result["release_rate_kg_s"], "unit": "kg/s"}
 
     @app.post("/source-models/tank-hole")
@@ -1532,7 +1546,7 @@ def create_app() -> FastAPI:
                 },
             )
         except (KeyError, ModelInputError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
         initial_release_rate = float(result["release_rate_kg_s"])
         inventory_mass = density * tank_cross_section_area * liquid_head
         emptying_time = inventory_mass / max(initial_release_rate, 1e-9)
@@ -1569,7 +1583,7 @@ def create_app() -> FastAPI:
                 },
             )
         except (KeyError, ModelInputError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
         velocity = float(result["exit_velocity_m_s"])
         reynolds = density * velocity * diameter / max(viscosity, 1e-12)
         if reynolds <= 2_000:
@@ -1604,7 +1618,7 @@ def create_app() -> FastAPI:
                 },
             )
         except (KeyError, ModelInputError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
         gas_constant = get_constant_value("shared.universal_gas_constant") / (float(payload["molecularWeight"]) / 1000.0)
         sonic_velocity = (float(payload["heatCapacityRatio"]) * gas_constant * float(payload["temperatureK"])) ** 0.5
         return {
@@ -1635,7 +1649,7 @@ def create_app() -> FastAPI:
                 },
             )
         except (KeyError, ModelInputError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
         gas_constant = get_constant_value("shared.universal_gas_constant") / (float(payload["molecularWeight"]) / 1000.0)
         sonic_velocity = (float(payload.get("heatCapacityRatio", 1.3)) * gas_constant * float(payload["temperatureK"])) ** 0.5
         return {
@@ -1662,7 +1676,7 @@ def create_app() -> FastAPI:
                 },
             )
         except (KeyError, ModelInputError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
         return {
             "vaporFraction": result["flash_fraction"],
             "liquidFraction": round(1.0 - float(result["flash_fraction"]), 6),
@@ -1675,28 +1689,28 @@ def create_app() -> FastAPI:
         try:
             return select_release_scenario(payload)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/source-models/conservative-analysis")
     def source_conservative_analysis_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return apply_conservative_analysis(payload)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/dispersion/gaussian-plume")
     def gaussian_plume_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return run_gaussian_plume(payload)
         except (KeyError, ModelInputError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/dispersion/gaussian-puff")
     def gaussian_puff_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return run_gaussian_puff(payload)
         except (KeyError, ModelInputError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/dispersion/dense-gas")
     def dense_gas_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
@@ -1708,21 +1722,21 @@ def create_app() -> FastAPI:
                     request["gasDensityKgM3"] = material["density"]
             return run_dense_gas(request)
         except (KeyError, ModelInputError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/dispersion/isopleth")
     def isopleth_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return get_isopleth(payload)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/dispersion/toxic-endpoints/evaluate")
     def toxic_endpoints_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return evaluate_toxic_endpoints(payload)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/dispersion/prevention-mitigation")
     def dispersion_mitigation_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
@@ -1738,168 +1752,168 @@ def create_app() -> FastAPI:
                 }
             )
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/fire-explosion/flammability/mixture")
     def flammability_mixture_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return evaluate_flammability_mixture(payload)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/fire-explosion/loc")
     def loc_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return calculate_loc(payload)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/fire-explosion/ignition-energy")
     def ignition_energy_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return evaluate_ignition_energy(payload)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/fire-explosion/tnt-equivalency")
     def tnt_equivalency_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return calculate_tnt_equivalency(payload)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/fire-explosion/multi-energy")
     def multi_energy_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return calculate_multi_energy_blast(payload)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/fire-explosion/vce")
     def vce_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return evaluate_vce(payload)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/fire-explosion/bleve")
     def bleve_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return evaluate_bleve(payload)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/prevention/inerting/purge")
     def inerting_purge_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return solve_purging_strategy(payload)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/prevention/static-electricity/risk")
     def static_electricity_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return solve_static_electricity_risk(payload)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/prevention/area-classification")
     def area_classification_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return solve_area_classification(payload)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/prevention/fire-protection/strategy")
     def fire_protection_strategy_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return solve_fire_protection_strategy(payload)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/reactivity/calorimetry/interpret")
     def calorimetry_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return interpret_calorimetry(payload)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/reactivity/screening")
     def reactivity_screening_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return screen_reactivity(payload)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/reactivity/control")
     def reactivity_control_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return recommend_reactivity_controls(payload)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/relief/devices/select")
     def relief_device_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return select_relief_device(payload)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/relief/system/analyze")
     def relief_system_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return analyze_relief_system(payload)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/relief/effluent-handling/select")
     def effluent_handling_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return select_effluent_handling(payload)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/relief/sizing/liquid")
     def relief_sizing_liquid_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return size_liquid_relief(payload)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/relief/sizing/gas-vapor")
     def relief_sizing_gas_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return size_gas_vapor_relief(payload)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/relief/sizing/two-phase")
     def relief_sizing_two_phase_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return size_two_phase_relief(payload)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/relief/sizing/deflagration-vent")
     def relief_sizing_deflagration_vent_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return size_deflagration_vent(payload)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/relief/sizing/external-fire")
     def relief_sizing_external_fire_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return size_external_fire_relief(payload)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/relief/sizing/thermal-expansion")
     def relief_sizing_thermal_expansion_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return size_thermal_expansion_relief(payload)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
 
     @app.post("/hazard-evaluation/checklist")
     def hazard_checklist_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
@@ -1946,7 +1960,7 @@ def create_app() -> FastAPI:
         try:
             outputs = solve_source_model(request.model_type, request.inputs)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
         return _service_response(request.model_type, outputs, SOURCE_MODEL_METADATA)
 
     @app.post("/dispersion-models/solve", response_model=ServiceResponse)
@@ -1954,7 +1968,7 @@ def create_app() -> FastAPI:
         try:
             outputs = solve_dispersion_model(request.model_type, request.inputs)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
         return _service_response(request.model_type, outputs, DISPERSION_MODEL_METADATA)
 
     @app.post("/fire-explosion-models/solve", response_model=ServiceResponse)
@@ -1962,7 +1976,7 @@ def create_app() -> FastAPI:
         try:
             outputs = solve_fire_explosion_model(request.model_type, request.inputs)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
         return _service_response(request.model_type, outputs, FIRE_EXPLOSION_METADATA)
 
     @app.post("/effect-models/solve", response_model=ServiceResponse)
@@ -1970,7 +1984,7 @@ def create_app() -> FastAPI:
         try:
             outputs = solve_effect_model(request.model_type, request.inputs)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
         return _service_response(request.model_type, outputs, EFFECT_MODEL_METADATA)
 
     @app.post("/toxic-criteria/lookup", response_model=ServiceResponse)
@@ -1978,7 +1992,7 @@ def create_app() -> FastAPI:
         try:
             outputs = lookup_toxic_criteria(request.inputs)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
         return _service_response("toxic_criteria_lookup", outputs, TOXIC_CRITERIA_METADATA)
 
     @app.post("/prevention-response-models/solve", response_model=ServiceResponse)
@@ -1986,7 +2000,7 @@ def create_app() -> FastAPI:
         try:
             outputs = solve_prevention_response_model(request.model_type, request.inputs)
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
         return _service_response(request.model_type, outputs, PREVENTION_RESPONSE_METADATA)
 
     @app.post("/visualization/solve", response_model=VisualizationResponse)
@@ -1994,7 +2008,7 @@ def create_app() -> FastAPI:
         try:
             payload = build_visualization_layer(request.layer_type, request.inputs)
         except (ModelInputError, KeyError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
         return VisualizationResponse(layer_type=request.layer_type, payload=payload)
 
     @app.post("/signs/analyze", response_model=SignAnalysisResponse)
@@ -2002,7 +2016,7 @@ def create_app() -> FastAPI:
         try:
             payload = analyze_sign(request.model_dump(exclude_none=True))
         except ModelInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Invalid request parameters.") from exc
         return SignAnalysisResponse(
             sign_type=str(payload["sign_type"]),
             confidence=float(payload["confidence"]),
@@ -2035,8 +2049,15 @@ def create_app() -> FastAPI:
         return _execute_model(model_id, request)
 
     @app.get("/gis/pipeline-routes", response_model=PipelineRouteListResponse)
-    def list_gis_pipeline_routes() -> PipelineRouteListResponse:
-        return PipelineRouteListResponse(items=[_route_to_schema(route) for route in list_pipeline_routes()])
+    def list_gis_pipeline_routes(
+        offset: int = Query(default=0, ge=0, le=2**31 - 1),
+        page_size: int = Query(default=25, ge=1, le=50),
+    ) -> PipelineRouteListResponse:
+        rows = list_pipeline_routes(offset=offset, limit=page_size + 1)
+        return PipelineRouteListResponse(
+            items=[_route_to_schema(route) for route in rows[:page_size]],
+            next_offset=offset + page_size if len(rows) > page_size else None,
+        )
 
     @app.post("/gis/pipeline-routes", response_model=PipelineRoute)
     def create_gis_pipeline_route(request: PipelineRouteCreateRequest) -> PipelineRoute:
@@ -2114,13 +2135,27 @@ def create_app() -> FastAPI:
             release_point=release_point,
         )
 
+    original_schema = app.openapi
+
+    def secured_schema() -> dict[str, Any]:
+        schema = original_schema()
+        schemes = schema.setdefault("components", {}).setdefault("securitySchemes", {})
+        schemes["BearerToken"] = {"type": "http", "scheme": "bearer"}
+        for path, operations in schema["paths"].items():
+            if path not in PUBLIC_PATHS:
+                for method, operation in operations.items():
+                    if method in {"get", "post", "patch", "delete"}:
+                        operation["security"] = [{"BearerToken": []}]
+        return schema
+
+    app.openapi = secured_schema
     return app
 
 
 def main() -> None:
     import uvicorn
 
-    uvicorn.run("deepsafety.api:app", host="127.0.0.1", port=8000, reload=False)
+    uvicorn.run("deepsafety.api:app", host="127.0.0.1", port=8000, reload=False, access_log=False, proxy_headers=False)
 
 
 app = create_app()

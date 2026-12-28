@@ -28,6 +28,10 @@ def interpret_calorimetry(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def screen_reactivity(payload: dict[str, Any]) -> dict[str, Any]:
+    for key in ("materials", "contaminants"):
+        items = payload.get(key, [])
+        if not isinstance(items, list) or len(items) > 100 or any(not isinstance(item, str) or len(item) > 200 for item in items):
+            raise ModelInputError("Invalid material list.")
     materials = [str(item) for item in payload.get("materials", [])]
     if not materials:
         raise ModelInputError("Input 'materials' must be a non-empty list.")

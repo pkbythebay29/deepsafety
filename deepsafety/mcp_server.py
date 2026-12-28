@@ -7,6 +7,10 @@ from typing import Any
 
 import httpx
 
+from deepsafety.client import DeepSafetyClient
+from deepsafety.net import segment
+from deepsafety.security import bounded_json
+
 
 API_BASE = os.environ.get("DEEPSAFETY_API_BASE", "http://127.0.0.1:8000").rstrip("/")
 PROTOCOL_VERSION = "2024-11-05"
@@ -76,19 +80,6 @@ TOOLS = [
         "name": "get_service_catalog",
         "description": "Fetch the DeepSafety service catalog with equations, assumptions, constants, and references.",
         "inputSchema": {"type": "object", "properties": {}},
-    },
-    {
-        "name": "call_api_path",
-        "description": "Call any DeepSafety API path directly. Use this for newly added OpenAPI-aligned endpoints that are not yet exposed as dedicated MCP tools.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "method": {"type": "string"},
-                "path": {"type": "string"},
-                "body": {"type": "object"},
-            },
-            "required": ["method", "path"],
-        },
     },
     {
         "name": "define_scenario",
@@ -221,8 +212,6 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "image_base64": {"type": "string"},
-                "image_media_type": {"type": "string"},
                 "observed_text": {"type": "string"},
                 "locale": {"type": "string"},
                 "site_context": {"type": "string"},
@@ -245,29 +234,36 @@ def _send(message: dict[str, Any]) -> None:
 
 def _read_message() -> dict[str, Any] | None:
     content_length = None
-    while True:
-        line = sys.stdin.buffer.readline()
-        if not line:
+    for _ in range(16):
+        line = sys.stdin.buffer.readline(1025)
+        if not line or len(line) > 1024:
             return None
         if line == b"\r\n":
             break
         if line.lower().startswith(b"content-length:"):
-            content_length = int(line.split(b":", 1)[1].strip())
-
-    if content_length is None:
+            size = line.split(b":", 1)[1].strip()
+            if content_length is not None or not size.isdigit() or len(size) > 7:
+                return None
+            content_length = int(size)
+    else:
         return None
-
+    if not content_length or content_length > 2 * 1024 * 1024:
+        return None
     payload = sys.stdin.buffer.read(content_length)
-    if not payload:
+    if len(payload) != content_length:
         return None
-    return json.loads(payload.decode("utf-8"))
+    try:
+        message = bounded_json(json.loads(payload.decode("utf-8")))
+    except (ValueError, RecursionError, OverflowError):
+        return None
+    if not isinstance(message, dict) or not isinstance(message.get("params", {}), dict):
+        return None
+    return message
 
 
 def _call_api(method: str, path: str, payload: dict[str, Any] | None = None) -> Any:
-    with httpx.Client(timeout=30.0) as client:
-        response = client.request(method, f"{API_BASE}{path}", json=payload)
-        response.raise_for_status()
-        return response.json()
+    client = DeepSafetyClient(API_BASE, token=os.environ.get("DEEPSAFETY_API_TOKEN"))
+    return client.request(method, path, payload)
 
 
 def _tool_result(data: Any) -> dict[str, Any]:
@@ -290,20 +286,24 @@ def _tool_error(message: str) -> dict[str, Any]:
 
 
 def _handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(arguments, dict):
+        return _tool_error("Invalid tool arguments.")
     try:
         if name == "list_models":
+            if not isinstance(arguments.get("include_planned", True), bool):
+                return _tool_error("Invalid include_planned.")
             include_planned = str(arguments.get("include_planned", True)).lower()
             data = _call_api("GET", f"/models?include_planned={include_planned}")
             return _tool_result(data)
 
         if name == "get_model":
-            data = _call_api("GET", f"/models/{arguments['model_id']}")
+            data = _call_api("GET", f"/models/{segment(arguments['model_id'])}")
             return _tool_result(data)
 
         if name == "calculate_model":
             data = _call_api(
                 "POST",
-                f"/models/{arguments['model_id']}/calculate",
+                f"/models/{segment(arguments['model_id'])}/calculate",
                 {
                     "inputs": arguments.get("inputs", {}),
                     "constants": arguments.get("constants", {}),
@@ -328,20 +328,12 @@ def _handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
 
         if name == "list_constants":
             model_id = arguments.get("model_id")
-            path = f"/constants/{model_id}" if model_id else "/constants"
+            path = f"/constants/{segment(model_id)}" if model_id else "/constants"
             data = _call_api("GET", path)
             return _tool_result(data)
 
         if name == "get_service_catalog":
             data = _call_api("GET", "/service-catalog")
-            return _tool_result(data)
-
-        if name == "call_api_path":
-            method = str(arguments["method"]).upper()
-            path = str(arguments["path"])
-            if not path.startswith("/"):
-                path = f"/{path}"
-            data = _call_api(method, path, arguments.get("body"))
             return _tool_result(data)
 
         if name == "define_scenario":
@@ -385,17 +377,13 @@ def _handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             return _tool_result(data)
 
         if name == "lookup_toxic_criteria":
+            inputs = {"chemical": arguments["chemical"]}
+            for key in ("criteria_names", "criteria_overrides"):
+                if key in arguments:
+                    inputs[key] = arguments[key]
             data = _call_api(
-                "POST",
-                "/toxic-criteria/lookup",
-                {
-                    "model_type": "toxic_criteria_lookup",
-                    "inputs": {
-                        "chemical": arguments["chemical"],
-                        "criteria_names": arguments.get("criteria_names"),
-                        "criteria_overrides": arguments.get("criteria_overrides", {}),
-                    },
-                },
+                "POST", "/toxic-criteria/lookup",
+                {"model_type": "toxic_criteria_lookup", "inputs": inputs},
             )
             return _tool_result(data)
 
@@ -434,8 +422,6 @@ def _handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
                 "POST",
                 "/signs/analyze",
                 {
-                    "image_base64": arguments.get("image_base64"),
-                    "image_media_type": arguments.get("image_media_type"),
                     "observed_text": arguments.get("observed_text"),
                     "locale": arguments.get("locale"),
                     "site_context": arguments.get("site_context"),
@@ -446,13 +432,11 @@ def _handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             )
             return _tool_result(data)
     except httpx.HTTPStatusError as exc:
-        return _tool_error(
-            f"HTTP error {exc.response.status_code} from DeepSafety API: {exc.response.text}"
-        )
-    except Exception as exc:  # pragma: no cover - defensive MCP boundary handling.
-        return _tool_error(str(exc))
+        return _tool_error(f"API request failed with status {exc.response.status_code}.")
+    except Exception:
+        return _tool_error("Unable to complete API request.")
 
-    return _tool_error(f"Unknown tool '{name}'.")
+    return _tool_error("Unknown tool.")
 
 
 def _handle_message(message: dict[str, Any]) -> dict[str, Any] | None:
@@ -495,7 +479,7 @@ def _handle_message(message: dict[str, Any]) -> dict[str, Any] | None:
         return {
             "jsonrpc": "2.0",
             "id": request_id,
-            "error": {"code": -32601, "message": f"Method '{method}' not found."},
+            "error": {"code": -32601, "message": "Method not found."},
         }
 
     return None

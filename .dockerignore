@@ -14,3 +14,9 @@ docs
 notebooks
 tests
 *.pdf
+
+.env*
+*.sqlite*
+*.db
+*.pem
+*.key
